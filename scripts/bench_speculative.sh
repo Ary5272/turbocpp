@@ -5,7 +5,7 @@
 # Produces: a 4-way head-to-head:
 #
 #    1. baseline Q4_K_M, single-model decode             (ref tok/s)
-#    2. baseline Q4_K_M, speculative w/ Q2_K_M draft     (= 1.5-2.5x)
+#    2. baseline Q4_K_M, speculative w/ Q2_K draft     (= 1.5-2.5x)
 #    3. TurboQuant Q3_K_M, single-model decode           (memory-bound win)
 #    4. TurboQuant Q3_K_M, speculative w/ TQ-Q2_K draft  (compounded)
 #
@@ -38,8 +38,8 @@ prep() {
     turbocpp convert "$MODEL_DIR" --outfile "$OUT/base.f16.gguf" --outtype f16
     echo "[2/8] quantize Q4_K_M"
     turbocpp quantize "$OUT/base.f16.gguf" "$OUT/base.Q4_K_M.gguf" Q4_K_M
-    echo "[3/8] quantize Q2_K_M (the draft)"
-    turbocpp quantize "$OUT/base.f16.gguf" "$OUT/base.Q2_K_M.gguf" Q2_K_M
+    echo "[3/8] quantize Q2_K (the draft)"
+    turbocpp quantize "$OUT/base.f16.gguf" "$OUT/base.Q2_K.gguf" Q2_K
 
     echo "[4/8] TurboQuant rotate"
     turbocpp rotate "$MODEL_DIR" "$OUT/rotated"
@@ -71,7 +71,7 @@ bench_spec() {
 
 prep
 bench_single "baseline Q4_K_M"          "$OUT/base.Q4_K_M.gguf"
-bench_spec   "baseline Q4_K_M"          "$OUT/base.Q4_K_M.gguf" "$OUT/base.Q2_K_M.gguf"
+bench_spec   "baseline Q4_K_M"          "$OUT/base.Q4_K_M.gguf" "$OUT/base.Q2_K.gguf"
 bench_single "TurboQuant Q3_K_M"        "$OUT/tq.Q3_K_M.gguf"
 bench_spec   "TurboQuant Q3_K_M"        "$OUT/tq.Q3_K_M.gguf"   "$OUT/tq.Q2_K.gguf"
 
@@ -84,7 +84,7 @@ the matching single-model row.
 
 Expected (memory-bound CPU, e.g. Sapphire Rapids 8-core, DDR5):
   baseline single-model Q4_K_M     ~ 1.0x ref
-  baseline speculative + Q2_K_M    ~ 1.6-2.4x
+  baseline speculative + Q2_K    ~ 1.6-2.4x
   TurboQuant single-model Q3_K_M   ~ 1.2x
   TurboQuant speculative + TQ-Q2_K ~ 2.0-3.0x
 MSG

@@ -19,7 +19,7 @@
 | 🚀 **Live demo** | [huggingface.co/spaces/AIencoder/turboquant-visualizer](https://huggingface.co/spaces/AIencoder/turboquant-visualizer) |
 | 📦 **PyPI** | `pip install 'turbocpp[runtime]'` ([PyPI](https://pypi.org/project/turbocpp/)) |
 | 🐳 **GHCR** | `docker pull ghcr.io/ary5272/turbocpp:cpu` (also `:server`, `:turboquant`) |
-| 🔧 **Wheel mirror** | [datasets/AIencoder/TurboCpp_Wheels](https://huggingface.co/datasets/AIencoder/TurboCpp_Wheels) — prebuilt `llama-cpp-python` for every CPU feature combo |
+| 🔧 **Prebuilt wheels** | [datasets/AIencoder/llama-cpp-wheels](https://huggingface.co/datasets/AIencoder/llama-cpp-wheels) — prebuilt `llama-cpp-python` per CPU tier / GPU backend / OS; `turbocpp pick-wheel` picks one |
 | 📜 **License** | MIT |
 
 ---
@@ -96,12 +96,17 @@ pip install 'turbocpp[runtime]'
 pip install turbocpp
 pip install $(turbocpp pick-wheel)
 
-# Force a specific CPU variant or GPU backend:
+# Force a specific CPU tier or GPU backend:
 pip install $(turbocpp pick-wheel --gpu cuda12)
-pip install $(turbocpp pick-wheel --variant basic_avx512_fma_f16c_vnni)
+pip install $(turbocpp pick-wheel --variant basic_avx512_fma_f16c_vnni_vbmi)
 
-# Plan installs for another host (different Python version):
-turbocpp pick-wheel --py 3.10 --variant basic_avx2_fma_f16c
+# Plan installs for another host / OS, or pin an older llama-cpp-python
+# (wheels before 0.3.20 are per-CPython, hence --py):
+turbocpp pick-wheel --platform windows-x86_64
+turbocpp pick-wheel --version 0.3.16 --py 3.10
+
+# The full fallback ladder (best tier first), keeping only URLs that exist:
+turbocpp pick-wheel --all --check
 
 # From the GitHub Release (always points at the latest tag — useful in
 # environments where PyPI is mirrored / blocked):
@@ -159,7 +164,7 @@ $ turbocpp info --field llama_cpp.version
 
 | subcommand | purpose | notes |
 |---|---|---|
-| `rotate` | Apply Walsh-Hadamard rotation to a HF model directory | needs `[rotate]` extra |
+| `rotate` | Apply Walsh-Hadamard rotation to a HF model directory | needs `[rotate]` extra; verifies the logits before saving; `--kv-cache` also rotates V for a quantized V cache |
 | `bench` | Synthetic rotation/quant MSE microbench (no model needed) | `--format json` for machine-readable |
 | `generate` | One-shot inference | streams tokens; `--format jsonl` for one JSON-per-token |
 | `chat` | Multi-turn REPL with persistent per-model history | `/help` for slash commands, `--history PATH` to override file |
@@ -176,7 +181,7 @@ $ turbocpp info --field llama_cpp.version
 | `list-templates` | Chat templates llama-cpp-python knows about | |
 | `rm-model` | Delete cached GGUFs | `--all`, `--dry-run`, glob support |
 | `config` | Scaffold / show / validate `~/.config/turbocpp/config.toml` | `init / show / path / validate` |
-| `pick-wheel` | Print best prebuilt `llama-cpp-python` wheel URL for this host | `--gpu`, `--py`, `--variant`, `--all` |
+| `pick-wheel` | Print best prebuilt `llama-cpp-python` wheel URL for this host | `--gpu`, `--variant`, `--platform`, `--version`, `--py`, `--all`, `--check` |
 | `convert` | HF model → GGUF (delegates to llama.cpp Docker image) | needs Docker |
 | `quantize` | GGUF → quantized GGUF (defaults to `Q4_K_M` if no type given) | needs Docker |
 | `perplexity` | Perplexity on a corpus | needs Docker |
@@ -194,7 +199,10 @@ $ turbocpp info --field llama_cpp.version
 
 `-ngl / --n-gpu-layers N` (offload N transformer layers to GPU; `-1` = all),
 `--ctx N` (context window), `--threads N`, `--n-batch N`,
-`--rope-freq-base`, `--rope-freq-scale`, `--flash-attn`.
+`--rope-freq-base`, `--rope-freq-scale`, `--flash-attn`,
+`--cache-type-k TYPE` / `--cache-type-v TYPE` (KV cache data type:
+`f16`, `q8_0`, `q4_0`, …; a quantized V cache turns on `--flash-attn`,
+which llama.cpp requires for it).
 
 `turbocpp` warns when `-ngl` is set but the installed `llama-cpp-python`
 wheel is CPU-only — that combination silently ignores the flag, which
@@ -390,7 +398,7 @@ both model files in and prints a clear error if Docker is missing.
 ## Docker images
 
 Three GHCR images, all install `llama-cpp-python` from a **prebuilt
-wheel** at `AIencoder/TurboCpp_Wheels` — no source compile,
+wheel** at `AIencoder/llama-cpp-wheels` — no source compile,
 ~30s image build (vs ~10 min for source). Runs on any x86_64 host with
 AVX2 + FMA + F16C (effectively every cloud / CI / consumer CPU since
 2013).
@@ -420,8 +428,9 @@ A new image is pushed to GHCR on every `main` commit and every `v*` tag
 at a different prebuilt wheel (CUDA / AVX-512 / Sapphire Rapids / …):
 
 ```bash
+# --platform: the image is Linux x86_64 whatever OS you build it on
 docker build --target cpu \
-    --build-arg LLAMA_CPP_WHEEL_URL="$(turbocpp pick-wheel --gpu cuda12)" \
+    --build-arg LLAMA_CPP_WHEEL_URL="$(turbocpp pick-wheel --platform linux-x86_64 --gpu cuda12)" \
     -t turbocpp:cpu-cuda12 .
 ```
 
@@ -488,6 +497,23 @@ back on LLaMA-2-7B.
 | **TurboQuant Q3_K_M**            | 3.5   | ≈ baseline Q4_K_M | **~1.20–1.30× faster** on memory-bound CPUs |
 | TurboQuant Q2_K (aggressive)     | 2.6   | usable for some tasks | **~1.5× faster** |
 
+> **Measure on your model.** The quality column hasn't been reproduced
+> here. On two small models (wikitext-2, ctx 512, llama.cpp
+> `llama-perplexity`), rotation was exact but didn't help after
+> quantization:
+>
+> | model | f16 base → rotated | Q4_0 base → rotated | Q4_K_M base → rotated |
+> |---|---|---|---|
+> | SmolLM2-135M (40 chunks; `rotate --block 64 --kv-cache`) | 16.643 → 16.642 | 20.77 → 26.09 | 17.46 → 17.85 |
+> | Qwen2.5-0.5B (20 chunks; `rotate --block 128`) | 14.692 → 14.692 | 16.43 → 16.81 | — |
+>
+> (Rotated models quantized with `--token-embedding-type q8_0`, matching
+> the type llama.cpp gives a tied embedding.) On SmolLM2 the loss comes
+> from folding the RMSNorm `γ` into the weights, which rotation requires:
+> folding alone gives the same Q4_0 perplexity (25.45), and SmolLM2's `γ`
+> is very uneven (layer 0 spans 0.000–0.309). Compare `turbocpp perplexity`
+> on both versions before you ship one.
+
 The speedup comes from memory bandwidth: decoding is bandwidth-bound on
 nearly all consumer CPUs (and on Sapphire Rapids when AMX tiles aren't
 saturated). Fewer bytes per weight read each step = fewer cycles waiting
@@ -498,12 +524,19 @@ the AVX2 default on Sapphire Rapids / Zen4) and speculative decoding
 
 ### KV cache: also YES (long context)
 
-`turboquant.kvcache.rotate_kv_for_cache_quant()` Hadamard-rotates the
-attention output projection so K and V live in a Gaussianized frame
-**inside** the KV cache. Combine with llama.cpp's
-`--cache-type-k q4_0 --cache-type-v q4_0` and you get usable quality
-at half the KV bandwidth — meaningful at 8K+ context where KV reads
-dominate.
+`turbocpp rotate --kv-cache` (`turboquant.kvcache.rotate_kv_for_cache_quant()`)
+also Hadamard-rotates each attention head's value space — `W_v`'s
+output rows and `W_o`'s input columns — so V lives in a Gaussianized
+frame **inside** the KV cache while the model's output is unchanged.
+Run the result with a quantized V cache: `--flash-attn --cache-type-v q8_0`
+in `turbocpp generate / chat / serve`, or `-fa on --cache-type-v q8_0`
+for llama.cpp's own tools. That halves V-cache bandwidth, which matters
+at 8K+ context where KV reads dominate.
+
+K isn't rotated: llama.cpp caches K *after* RoPE, and RoPE doesn't
+commute with a Hadamard transform, so an offline rotation of `W_k`
+would change the attention scores. (QuaRot-style K rotation needs an
+online transform after RoPE, which stock llama.cpp doesn't have.)
 
 ### Reproduce the numbers
 
@@ -537,26 +570,35 @@ producers (write to residual stream):  tok_embed, W_o,    W_down
 consumers (read from residual stream): W_q, W_k, W_v, W_gate, W_up, lm_head
 ```
 
-Since `H · Hᵀ = I`, the rotations cancel through the network. Forward
-pass in fp32 is bit-identical. But quantization noise is computed on
+Since `H · Hᵀ = I`, the rotations cancel through the network: the
+fp32 forward pass is unchanged up to float rounding (`turbocpp rotate`
+checks the logits before it saves anything). But quantization noise is computed on
 the ROTATED weights, whose per-block distribution is near-Gaussian
 thanks to the central-limit theorem — and Gaussian distributions
 quantize well, while heavy-tailed real LLM weights don't.
 
 RMSNorm is rotation-equivariant only if its `γ` vector is uniform.
 Pass 1 absorbs each `γ` into the FOLLOWING linear (`W ← W · diag(γ)`)
-and then sets `γ ← 1`, after which the rotation is safe. See
-[`turboquant/turboquant.py`](turboquant/turboquant.py) — ~100 lines —
-and [`turboquant/test_turboquant.py`](turboquant/test_turboquant.py)
-for the invariance proofs (orthogonality, dot-product preservation,
-QK^T preservation in the KV-rotation variant).
+and then sets `γ ← 1`, after which the rotation is safe. A tied
+`lm_head` is untied first, because the embedding (a producer) and the
+`lm_head` (a consumer) need different rotations.
+
+That covers pre-norm RMSNorm decoders: LLaMA 1/2/3, Mistral, Qwen 2/2.5/3,
+Phi-3, SmolLM, … `rotate` refuses models where the rotation isn't exact,
+rather than writing a broken checkpoint: Gemma (`1 + γ` norms), models
+with post- or sandwich norms (OLMo 2, Gemma 2), LayerNorm models
+(Cohere, Falcon, GPT-2), and MoE. See
+[`turboquant/turboquant.py`](turboquant/turboquant.py) and
+[`turboquant/test_turboquant.py`](turboquant/test_turboquant.py), which
+checks orthogonality, dot-product preservation, and that rotated tiny
+HF models of each supported family produce the original logits.
 
 ---
 
 ## Tests + CI
 
 ```bash
-pytest -q turboquant/                       # ~120 tests (CLI + rotation math)
+pytest -q turboquant/                       # ~190 tests (CLI + rotation math)
 ctest --test-dir extras/standalone/build    # standalone-engine kernels
 ```
 

@@ -186,26 +186,225 @@ def test_bench_rotation_helps_quantization():
     )
 
 
-def test_kv_rotation_preserves_attention_score():
-    """Per-head Hadamard inside attention's head_dim must preserve QK^T:
-    (Q H) (K H)^T = Q H H^T K^T = Q K^T
-    """
+def _toy_attention(h, Wv, Wo, probs, n_heads, n_kv, head_dim):
+    """softmax(QKᵀ)·V·W_oᵀ with given attention probabilities, GQA-aware."""
+    v = (h @ Wv.t()).view(h.shape[0], n_kv, head_dim)
+    group = n_heads // n_kv
+    heads = [probs[i] @ v[:, i // group, :] for i in range(n_heads)]
+    return torch.cat(heads, dim=-1) @ Wo.t()
+
+
+@pytest.mark.parametrize("n_kv", [4, 2, 1])  # MHA, GQA, MQA
+def test_kv_rotation_preserves_attention_output(n_kv):
+    """Rotating V's head space and W_o's input axis by the same per-head H
+    leaves attention's output unchanged for any attention pattern."""
     from turboquant.kvcache import rotate_kv_for_cache_quant
 
     m = _build_tiny_model_unit_norms()
-
-    # Synthetic Q, K from a random hidden state.
+    attn = m.model.layers[0].self_attn
+    n_heads, head_dim = 4, 64
+    attn.head_dim = head_dim
+    attn.v_proj = torch.nn.Linear(256, n_kv * head_dim, bias=False).double()
     torch.manual_seed(23)
-    h = torch.randn(8, 256, dtype=torch.float64)
-    Wq = m.model.layers[0].self_attn.q_proj.weight.data
-    Wk = m.model.layers[0].self_attn.k_proj.weight.data
-    pre_qk = (h @ Wq.t()) @ (h @ Wk.t()).t()
+    T = 8
+    h = torch.randn(T, 256, dtype=torch.float64)
+    probs = torch.softmax(torch.randn(n_heads, T, T, dtype=torch.float64), dim=-1)
+    Wq0, Wk0 = attn.q_proj.weight.clone(), attn.k_proj.weight.clone()
+    pre = _toy_attention(h, attn.v_proj.weight, attn.o_proj.weight, probs, n_heads, n_kv, head_dim)
 
-    rotate_kv_for_cache_quant(m, block_size=128)
+    assert rotate_kv_for_cache_quant(m) == head_dim
 
-    Wq2 = m.model.layers[0].self_attn.q_proj.weight.data
-    Wk2 = m.model.layers[0].self_attn.k_proj.weight.data
-    post_qk = (h @ Wq2.t()) @ (h @ Wk2.t()).t()
-    assert torch.allclose(pre_qk, post_qk, atol=1e-9), (
-        f"KV rotation changed Q·K^T: max diff {(pre_qk - post_qk).abs().max()}"
+    post = _toy_attention(h, attn.v_proj.weight, attn.o_proj.weight, probs, n_heads, n_kv, head_dim)
+    assert torch.allclose(pre, post, atol=1e-10), f"max diff {(pre - post).abs().max()}"
+    # K is cached after RoPE, which doesn't commute with H: Q/K stay as-is.
+    assert torch.equal(attn.q_proj.weight, Wq0) and torch.equal(attn.k_proj.weight, Wk0)
+
+
+def test_kv_rotation_rejects_block_straddling_heads():
+    from turboquant.kvcache import rotate_kv_for_cache_quant
+
+    m = _build_tiny_model_unit_norms()
+    m.model.layers[0].self_attn.head_dim = 64
+    with pytest.raises(ValueError, match="divides head_dim"):
+        rotate_kv_for_cache_quant(m, block_size=128)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end on real (tiny, random-weight) Hugging Face architectures
+# ---------------------------------------------------------------------------
+_TINY = dict(
+    hidden_size=128,
+    intermediate_size=256,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    vocab_size=64,
+    max_position_embeddings=64,
+)
+
+
+def _tiny_hf(cfg_name, model_name, **overrides):
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, cfg_name):
+        pytest.skip(f"transformers {transformers.__version__} has no {cfg_name}")
+    cfg = getattr(transformers, cfg_name)(**{**_TINY, **overrides})
+    torch.manual_seed(0)
+    m = getattr(transformers, model_name)(cfg).eval().double()
+    with torch.no_grad():
+        for name, p in m.named_parameters():
+            if p.dim() == 1 and "norm" in name:
+                p.copy_(0.5 + torch.rand_like(p))  # non-trivial γ for the fusion pass
+            elif p.dim() == 1:
+                p.normal_(0, 0.1)  # biases
+    return m
+
+
+def _logits(m, ids):
+    with torch.no_grad():
+        return m(input_ids=ids).logits
+
+
+def _rel_err(a, b):
+    return ((a - b).abs().max() / b.abs().max()).item()
+
+
+# HF's RMSNorm computes in fp32 even for fp64 models, so "identical" means
+# ~1e-7 here; a broken rotation is off by ~1e-1.
+_TOL = 1e-5
+
+ARCHS = [
+    ("llama", "LlamaConfig", "LlamaForCausalLM", {}),
+    ("llama-tied", "LlamaConfig", "LlamaForCausalLM", {"tie_word_embeddings": True}),
+    (
+        "llama-biases",
+        "LlamaConfig",
+        "LlamaForCausalLM",
+        {"attention_bias": True, "mlp_bias": True},
+    ),
+    ("mistral", "MistralConfig", "MistralForCausalLM", {}),
+    ("qwen2-tied", "Qwen2Config", "Qwen2ForCausalLM", {"tie_word_embeddings": True}),
+    ("qwen3", "Qwen3Config", "Qwen3ForCausalLM", {"head_dim": 32}),
+    ("phi3-fused", "Phi3Config", "Phi3ForCausalLM", {"pad_token_id": 0}),
+]
+
+
+@pytest.mark.parametrize("label,cfg_name,model_name,overrides", ARCHS, ids=[a[0] for a in ARCHS])
+def test_rotation_preserves_logits(label, cfg_name, model_name, overrides):
+    from turboquant.kvcache import rotate_kv_for_cache_quant
+    from turboquant.turboquant import rotate_llama_model
+
+    m = _tiny_hf(cfg_name, model_name, **overrides)
+    ids = torch.randint(0, _TINY["vocab_size"], (2, 12), generator=torch.Generator().manual_seed(1))
+    ref = _logits(m, ids)
+    emb0 = m.get_input_embeddings().weight.clone()
+
+    rotate_llama_model(m, block_size=64)
+    assert _rel_err(_logits(m, ids), ref) < _TOL
+    assert not torch.allclose(m.get_input_embeddings().weight, emb0), "embeddings not rotated"
+    assert m.lm_head.weight is not m.get_input_embeddings().weight
+    assert m.config.tie_word_embeddings is False
+
+    rotate_kv_for_cache_quant(m)
+    assert _rel_err(_logits(m, ids), ref) < _TOL
+
+
+def test_rotated_tied_model_survives_save_and_reload(tmp_path):
+    """Untying must stick through save_pretrained/from_pretrained, or the
+    reloaded model silently re-ties lm_head to the rotated embedding."""
+    transformers = pytest.importorskip("transformers")
+    from turboquant.turboquant import rotate_llama_model
+
+    m = _tiny_hf("LlamaConfig", "LlamaForCausalLM", tie_word_embeddings=True)
+    ids = torch.randint(0, _TINY["vocab_size"], (1, 10), generator=torch.Generator().manual_seed(2))
+    ref = _logits(m, ids)
+    rotate_llama_model(m, block_size=64)
+    m.save_pretrained(tmp_path)
+    m2 = transformers.AutoModelForCausalLM.from_pretrained(tmp_path).eval().double()
+    assert m2.lm_head.weight is not m2.get_input_embeddings().weight
+    assert _rel_err(_logits(m2, ids), ref) < _TOL
+
+
+UNSUPPORTED = [
+    ("gemma", "GemmaConfig", "GemmaForCausalLM", {"head_dim": 32}, "Gemma"),
+    ("gemma2", "Gemma2Config", "Gemma2ForCausalLM", {"head_dim": 32}, "Gemma"),
+    ("olmo2", "Olmo2Config", "Olmo2ForCausalLM", {}, "post/sandwich norm"),
+    (
+        "mixtral",
+        "MixtralConfig",
+        "MixtralForCausalLM",
+        {"num_local_experts": 2},
+        "mixture-of-experts",
+    ),
+    ("cohere", "CohereConfig", "CohereForCausalLM", {}, "LayerNorm"),
+]
+
+
+@pytest.mark.parametrize(
+    "label,cfg_name,model_name,overrides,reason", UNSUPPORTED, ids=[u[0] for u in UNSUPPORTED]
+)
+def test_unsupported_architectures_are_refused_untouched(
+    label, cfg_name, model_name, overrides, reason
+):
+    from turboquant.turboquant import UnsupportedModelError, rotate_llama_model
+
+    m = _tiny_hf(cfg_name, model_name, **overrides)
+    before = {k: v.clone() for k, v in m.state_dict().items()}
+    with pytest.raises(UnsupportedModelError, match=reason):
+        rotate_llama_model(m, block_size=64)
+    assert all(torch.equal(before[k], v) for k, v in m.state_dict().items())
+
+
+def _save_tiny_checkpoint(path, cfg_name="LlamaConfig", model_name="LlamaForCausalLM", **overrides):
+    """A tiny fp32 checkpoint + word-level tokenizer, loadable by Auto*."""
+    pytest.importorskip("tokenizers")
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    m = _tiny_hf(cfg_name, model_name, **overrides).float()
+    m.save_pretrained(path)
+    vocab = {"[UNK]": 0, **{f"w{i}": i for i in range(1, 32)}}
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.WordLevel(vocab=vocab, unk_token="[UNK]")),
+        unk_token="[UNK]",
     )
+    tok.save_pretrained(path)
+    return m
+
+
+def test_cli_rotate_end_to_end(tmp_path, capsys):
+    transformers = pytest.importorskip("transformers")
+    from turboquant.cli import main
+
+    src, out = tmp_path / "src", tmp_path / "out"
+    m = _save_tiny_checkpoint(src, tie_word_embeddings=True)
+    ids = torch.randint(0, _TINY["vocab_size"], (1, 10), generator=torch.Generator().manual_seed(3))
+    ref = _logits(m, ids)
+
+    assert main(["rotate", str(src), str(out), "--block", "64", "--kv-cache"]) == 0
+    assert "self-check passed" in capsys.readouterr().out
+    rotated = transformers.AutoModelForCausalLM.from_pretrained(out).eval()
+    assert rotated.config.tie_word_embeddings is False
+    assert _rel_err(_logits(rotated, ids), ref) < 1e-4
+    # Tokenizer files are copied verbatim, not re-saved: a re-save writes the
+    # host transformers' format, which the converter's transformers may not
+    # read (transformers 5's list-valued extra_special_tokens breaks 4.x).
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        assert (out / name).read_bytes() == (src / name).read_bytes()
+
+
+def test_cli_rotate_refuses_unsupported_and_failed_selfcheck(tmp_path):
+    pytest.importorskip("transformers")
+    from turboquant.cli import main
+
+    gemma = tmp_path / "gemma"
+    _save_tiny_checkpoint(gemma, "GemmaConfig", "GemmaForCausalLM", head_dim=32)
+    with pytest.raises(SystemExit, match="can't rotate this model"):
+        main(["rotate", str(gemma), str(tmp_path / "o1"), "--block", "64"])
+
+    # Skipping the norm fusion really does break the model; the self-check
+    # must catch it and refuse to save.
+    llama = tmp_path / "llama"
+    _save_tiny_checkpoint(llama)
+    with pytest.raises(SystemExit, match="differ from the original"):
+        main(["rotate", str(llama), str(tmp_path / "o2"), "--block", "64", "--no-fuse"])
+    assert not (tmp_path / "o2" / "config.json").exists()

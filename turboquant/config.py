@@ -141,7 +141,7 @@ def _ensure_hf_cached(repo: str, filename: str) -> str:
     except ImportError as e:
         raise FileNotFoundError(
             f"cannot resolve {repo}:{filename}: huggingface_hub not installed. "
-            f"run: pip install 'huggingface_hub<2.0'"
+            "run: pip install huggingface_hub"
         ) from e
     cache = cache_dir()
     cache.mkdir(parents=True, exist_ok=True)

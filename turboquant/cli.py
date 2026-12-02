@@ -30,6 +30,66 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # rotate (delegates to the existing Python module — no behavior change)
 # ---------------------------------------------------------------------------
+def _from_pretrained_kwargs(torch) -> dict:
+    """fp32 load kwargs that work across transformers 4.40 … 5.x: `dtype`
+    replaced `torch_dtype` in 4.56, and on 4.x `low_cpu_mem_usage` (which
+    avoids a second full copy of the weights) needs accelerate."""
+    import importlib.util
+    import re
+
+    import transformers
+
+    ver = tuple(int(x) for x in re.findall(r"\d+", transformers.__version__)[:2])
+    kw: dict = {"dtype" if ver >= (4, 56) else "torch_dtype": torch.float32}
+    if ver < (5, 0) and importlib.util.find_spec("accelerate") is not None:
+        kw["low_cpu_mem_usage"] = True
+    return kw
+
+
+def _probe_logits(model, torch):
+    """Logits for a fixed pseudo-random prompt - the rotation self-check."""
+    n_vocab = model.get_input_embeddings().weight.shape[0]
+    g = torch.Generator().manual_seed(0)
+    ids = torch.randint(0, n_vocab, (1, 16), generator=g)
+    with torch.no_grad():
+        return model(input_ids=ids).logits.float()
+
+
+# Rotation doesn't touch the tokenizer, so `rotate` copies these from the
+# source byte-for-byte instead of re-saving them through AutoTokenizer:
+# a tokenizer_config.json written by transformers 5 doesn't load in the
+# transformers 4.x that llama.cpp's convert_hf_to_gguf.py runs on.
+_TOKENIZER_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "tokenizer.model",
+    "vocab.json",
+    "vocab.txt",
+    "merges.txt",
+    "chat_template.jinja",
+    "chat_template.json",
+)
+
+
+def _source_tokenizer_files(model_ref: str) -> list[Path]:
+    """The tokenizer files of a local model dir or hub repo, or [] if they
+    can't be found (the caller then falls back to AutoTokenizer)."""
+    root = Path(model_ref).expanduser()
+    if not root.is_dir():
+        try:
+            from huggingface_hub import snapshot_download
+
+            root = Path(snapshot_download(model_ref, allow_patterns=list(_TOKENIZER_FILES)))
+        except Exception:
+            return []
+    found = [root / n for n in _TOKENIZER_FILES if (root / n).is_file()]
+    # A tokenizer needs one of these; added_tokens.json etc. alone isn't one.
+    core = {"tokenizer.json", "tokenizer.model", "vocab.json", "vocab.txt"}
+    return found if any(f.name in core for f in found) else []
+
+
 def _cmd_rotate(args) -> int:
     try:
         import torch
@@ -37,7 +97,8 @@ def _cmd_rotate(args) -> int:
     except ImportError:
         sys.exit("rotate needs:  pip install 'turbocpp[rotate]'")
 
-    from . import rotate_llama_model
+    from .kvcache import rotate_kv_for_cache_quant
+    from .turboquant import UnsupportedModelError, check_supported, rotate_llama_model
 
     # Refuse to overwrite an existing non-empty output dir without an
     # explicit --overwrite. Saves the user from clobbering their last
@@ -49,24 +110,56 @@ def _cmd_rotate(args) -> int:
         )
 
     print(f"loading {args.model_dir} ...")
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model_dir, torch_dtype=torch.float32, low_cpu_mem_usage=True
-    )
-    tok = AutoTokenizer.from_pretrained(args.model_dir)
+    model = AutoModelForCausalLM.from_pretrained(args.model_dir, **_from_pretrained_kwargs(torch))
+    model.eval()
+    # Resolve the tokenizer before the (slow) rotation so a missing one
+    # fails fast.
+    tok_files = _source_tokenizer_files(args.model_dir)
+    tok = None if tok_files else AutoTokenizer.from_pretrained(args.model_dir)
+    try:
+        check_supported(model)
+    except UnsupportedModelError as e:
+        sys.exit(f"error: can't rotate this model: {e}")
 
+    ref = None if args.no_verify else _probe_logits(model, torch)
     print(f"rotating with block_size={args.block} (fuse_norms={not args.no_fuse}) ...")
-    rotate_llama_model(model, block_size=args.block, fuse_norms=not args.no_fuse)
+    try:
+        rotate_llama_model(model, block_size=args.block, fuse_norms=not args.no_fuse)
+        if args.kv_cache:
+            blk = rotate_kv_for_cache_quant(model)
+            print(f"rotated V/O per attention head (block {blk}) for V-cache quantization")
+    except ValueError as e:  # e.g. hidden size not divisible by --block
+        sys.exit(f"error: {e}")
+
+    if ref is not None:
+        out = _probe_logits(model, torch)
+        rel = ((out - ref).abs().max() / ref.abs().max().clamp_min(1e-6)).item()
+        if not rel <= args.tolerance:
+            sys.exit(
+                f"error: rotated model's logits differ from the original (max rel err "
+                f"{rel:.2e} > {args.tolerance:g}); not saving. This architecture probably "
+                "isn't rotation-safe - pass --no-verify to save anyway."
+            )
+        print(f"self-check passed: max relative logit error {rel:.1e}")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     print(f"saving rotated model to {args.out_dir} ...")
-    model.save_pretrained(args.out_dir, safe_serialization=True)
-    tok.save_pretrained(args.out_dir)
+    model.save_pretrained(args.out_dir)
+    if tok is not None:
+        tok.save_pretrained(args.out_dir)
+    else:
+        import shutil
+
+        for f in tok_files:
+            shutil.copyfile(f, args.out_dir / f.name)
     print(
         "done. next: convert + quantize:\n"
         f"  turbocpp convert  {args.out_dir} --outfile {args.out_dir.name}.gguf\n"
         f"  turbocpp quantize {args.out_dir.name}.gguf "
         f"{args.out_dir.name}-Q4_K_M.gguf Q4_K_M"
     )
+    if args.kv_cache:
+        print("then run with a quantized V cache, e.g.:  -fa on --cache-type-v q8_0")
     return 0
 
 
@@ -96,7 +189,7 @@ def _import_llama_cpp():
 
             url = best_wheel_url()
         except Exception:
-            url = "https://huggingface.co/datasets/AIencoder/TurboCpp_Wheels"
+            url = "https://huggingface.co/datasets/AIencoder/llama-cpp-wheels"
         return (
             "llama-cpp-python isn't installed. either:\n"
             "  pip install 'turbocpp[runtime]'\n"
@@ -144,6 +237,24 @@ def _build_grammar(args):
             raise SystemExit(f"--json-schema: invalid JSON in {path}: {e}") from None
         return LlamaGrammar.from_json_schema(_json.dumps(schema_obj))
     return None
+
+
+def _is_chat_history(obj) -> bool:
+    """A chat history is a list of {role: str, content: str, ...} dicts."""
+    return isinstance(obj, list) and all(
+        isinstance(m, dict) and isinstance(m.get("role"), str) and isinstance(m.get("content"), str)
+        for m in obj
+    )
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write via a temp file + rename, so a crash or ctrl-C mid-write can't
+    leave a truncated file behind."""
+    import os
+
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _msgs_to_markdown(msgs: list[dict]) -> str:
@@ -205,22 +316,86 @@ def _open_llama(args, **overrides):
                 )
         except ImportError:
             pass
-    # Optional shared knobs (only forwarded when the parser actually had
-    # them, so subcommands that don't expose them aren't affected).
-    n_batch = getattr(args, "n_batch", 0)
-    if n_batch:
-        kwargs["n_batch"] = n_batch
-    rope_freq_base = getattr(args, "rope_freq_base", 0.0)
-    if rope_freq_base:
-        kwargs["rope_freq_base"] = rope_freq_base
-    rope_freq_scale = getattr(args, "rope_freq_scale", 0.0)
-    if rope_freq_scale:
-        kwargs["rope_freq_scale"] = rope_freq_scale
-    flash_attn = getattr(args, "flash_attn", False)
-    if flash_attn:
-        kwargs["flash_attn"] = True
+    kwargs.update(_perf_kwargs(args))
     kwargs.update(overrides)
     return Llama(**kwargs)
+
+
+# ggml_type ids (ggml.h - part of the ABI, so stable) of the KV cache types
+# llama.cpp accepts for --cache-type-k / --cache-type-v.
+_KV_CACHE_TYPES = {
+    "f32": 0,
+    "f16": 1,
+    "bf16": 30,
+    "q8_0": 8,
+    "q4_0": 2,
+    "q4_1": 3,
+    "iq4_nl": 20,
+    "q5_0": 6,
+    "q5_1": 7,
+}
+
+
+def _add_perf_args(p: argparse.ArgumentParser) -> None:
+    """Llama() tuning flags shared by generate / chat / embed / serve."""
+    p.add_argument(
+        "--n-batch", type=int, default=0, metavar="N", help="logical batch size (0 = default)"
+    )
+    p.add_argument(
+        "--rope-freq-base",
+        type=float,
+        default=0.0,
+        metavar="F",
+        help="override RoPE base frequency (advanced; 0 = use model's metadata)",
+    )
+    p.add_argument(
+        "--rope-freq-scale",
+        type=float,
+        default=0.0,
+        metavar="F",
+        help="RoPE frequency scale for context-length stretching",
+    )
+    p.add_argument(
+        "--flash-attn",
+        action="store_true",
+        help="enable flash attention if the build supports it",
+    )
+    p.add_argument(
+        "--cache-type-k",
+        choices=_KV_CACHE_TYPES,
+        metavar="TYPE",
+        help="KV cache data type for K (default f16; " + ", ".join(_KV_CACHE_TYPES) + ")",
+    )
+    p.add_argument(
+        "--cache-type-v",
+        choices=_KV_CACHE_TYPES,
+        metavar="TYPE",
+        help="KV cache data type for V, e.g. q8_0 (implies --flash-attn). "
+        "Pairs with models rotated by `turbocpp rotate --kv-cache`.",
+    )
+
+
+def _perf_kwargs(args) -> dict:
+    """Llama() / ModelSettings kwargs for the _add_perf_args flags the user
+    set (subcommands without those flags get none)."""
+    out: dict = {}
+    for flag in ("n_batch", "rope_freq_base", "rope_freq_scale"):
+        if getattr(args, flag, 0):
+            out[flag] = getattr(args, flag)
+    if getattr(args, "flash_attn", False):
+        out["flash_attn"] = True
+    for flag, key in (("cache_type_k", "type_k"), ("cache_type_v", "type_v")):
+        name = getattr(args, flag, None)
+        if name:
+            out[key] = _KV_CACHE_TYPES[name]
+    if out.get("type_v") not in (None, 0, 1, 30) and not out.get("flash_attn"):
+        # llama.cpp refuses a quantized V cache without flash attention.
+        print(
+            "[turbocpp] note: a quantized V cache needs flash attention; enabling --flash-attn",
+            file=sys.stderr,
+        )
+        out["flash_attn"] = True
+    return out
 
 
 def _sampling_kwargs(args) -> dict:
@@ -302,7 +477,8 @@ def _cmd_generate(args) -> int:
             import json as _json
 
             sys.stderr.write("\n--- top_logprobs ---\n")
-            sys.stderr.write(_json.dumps(lp["top_logprobs"], indent=2))
+            # Logprobs come back as numpy float32, which json can't encode.
+            sys.stderr.write(_json.dumps(lp["top_logprobs"], indent=2, default=float))
             sys.stderr.write("\n")
     else:
         # Stream tokens as they're generated — no buffering wait.
@@ -333,7 +509,10 @@ def _cmd_generate(args) -> int:
             else:
                 sys.stdout.write(piece)
             sys.stdout.flush()
-            n += 1
+            # The last chunk only carries finish_reason (empty text): it's
+            # not a token.
+            if piece:
+                n += 1
     dt = time.time() - t0
     if not args.quiet:
         print(
@@ -376,10 +555,17 @@ def _cmd_chat(args) -> int:
     msgs: list[dict] = []
     if not args.no_resume and history_file.exists():
         try:
-            msgs = json.loads(history_file.read_text(encoding="utf-8"))
+            loaded = json.loads(history_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        if _is_chat_history(loaded):
+            msgs = loaded
             print(f"(resumed {len(msgs)} messages from {history_file.name})", file=sys.stderr)
-        except Exception:
-            msgs = []
+        else:
+            print(
+                f"(ignoring unreadable history in {history_file}; it'll be overwritten)",
+                file=sys.stderr,
+            )
     if not msgs and args.system:
         msgs.append({"role": "system", "content": args.system})
     elif msgs and args.system:
@@ -401,7 +587,7 @@ def _cmd_chat(args) -> int:
 
     def save():
         try:
-            history_file.write_text(json.dumps(msgs, indent=2), encoding="utf-8")
+            _write_text_atomic(history_file, json.dumps(msgs, indent=2))
         except OSError as e:
             print(f"(history save failed: {e})", file=sys.stderr)
 
@@ -501,8 +687,13 @@ def _cmd_chat(args) -> int:
                 print("(system prompt cleared)", file=sys.stderr)
             save()
             continue
-        if s.startswith("/save "):
-            target = Path(os.path.expanduser(s[6:].strip()))
+        cmd, _, arg = s.partition(" ")
+        arg = arg.strip()
+        if cmd in ("/save", "/load") and not arg:
+            print(f"(usage: {cmd} PATH)", file=sys.stderr)
+            continue
+        if cmd == "/save":
+            target = Path(os.path.expanduser(arg))
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.suffix.lower() == ".md":
@@ -513,22 +704,24 @@ def _cmd_chat(args) -> int:
             except OSError as e:
                 print(f"(save failed: {e})", file=sys.stderr)
             continue
-        if s.startswith("/load "):
-            target = Path(os.path.expanduser(s[6:].strip()))
+        if cmd == "/load":
+            target = Path(os.path.expanduser(arg))
             try:
                 loaded = json.loads(target.read_text(encoding="utf-8"))
-                if not isinstance(loaded, list) or not all(
-                    isinstance(m, dict) and "role" in m and "content" in m for m in loaded
-                ):
-                    print(
-                        "(load failed: expected a list of {role, content} dicts)",
-                        file=sys.stderr,
-                    )
-                else:
-                    msgs = loaded
-                    print(f"(loaded {len(msgs)} messages from {target})", file=sys.stderr)
-            except Exception as e:
+            except (OSError, ValueError) as e:
                 print(f"(load failed: {e})", file=sys.stderr)
+                continue
+            if not _is_chat_history(loaded):
+                print("(load failed: expected a list of {role, content} dicts)", file=sys.stderr)
+                continue
+            msgs = loaded
+            save()
+            print(f"(loaded {len(msgs)} messages from {target})", file=sys.stderr)
+            continue
+        if cmd[1:].isalpha() and cmd.startswith("/"):
+            # `/word` is a command; a message that merely starts with a
+            # path (`/etc/hosts is ...`) still goes to the model.
+            print(f"(unknown command {cmd} - /help lists them)", file=sys.stderr)
             continue
 
         msgs.append({"role": "user", "content": user})
@@ -547,16 +740,32 @@ def _cmd_chat(args) -> int:
                 grammar=grammar,
                 stream=True,
             ):
-                delta = chunk["choices"][0]["delta"].get("content", "")
-                sys.stdout.write(delta)
-                sys.stdout.flush()
-                reply += delta
-                n_chunks += 1
+                delta = chunk["choices"][0]["delta"].get("content") or ""
+                if delta:
+                    sys.stdout.write(delta)
+                    sys.stdout.flush()
+                    reply += delta
+                    n_chunks += 1
         except KeyboardInterrupt:
             print("\n(interrupted)", file=sys.stderr)
+        except Exception as e:
+            # e.g. the conversation outgrew --ctx, or the chat template
+            # rejected the message order. Drop the failed turn and carry on.
+            print(f"\n(error: {e})", file=sys.stderr)
+            if "context" in str(e).lower():
+                print(f"(/reset, or restart with a bigger --ctx than {args.ctx})", file=sys.stderr)
+            if not reply:
+                msgs.pop()
+                continue
+        if not reply:
+            # Interrupted before any output: forget the turn rather than
+            # keep a user message with no answer (templates that require
+            # user/assistant alternation would reject the next request).
+            msgs.pop()
+            continue
         # Streaming chunks ≈ tokens for content; close enough for a UX hint.
         dt = _time.time() - t0
-        if reply and dt > 0.05:
+        if dt > 0.05:
             print(
                 f"\n[~{n_chunks} chunks in {dt:.2f}s -> {n_chunks / max(dt, 1e-3):.1f} chunk/s]",
                 file=sys.stderr,
@@ -571,8 +780,8 @@ def _cmd_doctor(args) -> int:
     they're always consistent."""
     import shutil
     import sys
-    import urllib.request
 
+    from .cpu_features import url_exists
     from .runtime_probe import collect_runtime_topology
 
     info = collect_runtime_topology()
@@ -605,7 +814,10 @@ def _cmd_doctor(args) -> int:
     )
 
     v = info["cpu_variant"]
-    row("PASS" if "avx2" in v or "avx512" in v else "WARN", "cpu feature variant", v)
+    # Only Linux x86_64 has per-CPU-tier builds; `basic*` tiers without AVX2
+    # mean an old CPU (or a VM hiding its flags) and noticeably slower math.
+    slow_tier = v.startswith("basic") and "avx2" not in v and "avx512" not in v
+    row("WARN" if slow_tier else "PASS", "cpu feature variant", v)
 
     lcpp = info["llama_cpp"]
     if lcpp.get("installed"):
@@ -617,7 +829,11 @@ def _cmd_doctor(args) -> int:
             "yes" if gpu else "CPU-only build" if gpu is False else "couldn't probe",
         )
     else:
-        row("WARN", "llama-cpp-python", "not installed — `pip install turbocpp[runtime]`")
+        row(
+            "WARN",
+            "llama-cpp-python",
+            "not installed — `pip install $(turbocpp pick-wheel)` (prebuilt wheel)",
+        )
 
     if info["docker_present"]:
         row("PASS", "docker on PATH", shutil.which("docker") or "")
@@ -653,12 +869,16 @@ def _cmd_doctor(args) -> int:
     if getattr(args, "no_network", False):
         row("WARN", "HF wheel URL reachable", "skipped (--no-network)")
     else:
-        try:
-            url = info["best_wheel_url"]
-            urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=5).close()
-            row("PASS", "HF wheel URL reachable", url[:60] + "…")
-        except Exception as e:
-            row("WARN", "HF wheel URL reachable", f"{type(e).__name__}: {e}")
+        url = info["best_wheel_url"]
+        ok = url_exists(url, timeout=5) if url else False
+        if not url:
+            row("WARN", "HF wheel URL reachable", "no prebuilt wheel for this platform")
+        elif ok:
+            row("PASS", "HF wheel URL reachable", url.rsplit("/", 1)[-1])
+        elif ok is False:
+            row("WARN", "HF wheel URL reachable", f"404: {url}")
+        else:
+            row("WARN", "HF wheel URL reachable", "couldn't reach huggingface.co")
 
     print(f"\n{'OK' if fails == 0 else f'{fails} failure(s)'}.", file=sys.stderr)
     return fails
@@ -734,14 +954,33 @@ def _cmd_rm_model(args) -> int:
             print(p)
         return 0
     freed = 0
+    # `turbocpp download` (without --flat) stores files in huggingface_hub's
+    # layout: snapshots/<rev>/x.gguf is a symlink to blobs/<sha>. Removing
+    # just the symlink frees nothing, so collect the blobs and delete the
+    # ones no remaining snapshot links to.
+    cache_root = cache.resolve()
+    blobs: set[Path] = set()
     for p in files:
         try:
-            sz = p.stat().st_size
+            if p.is_symlink():
+                target = p.resolve()
+                if target.is_relative_to(cache_root):
+                    blobs.add(target)
+            else:
+                freed += p.stat().st_size
             p.unlink()
-            freed += sz
             print(f"rm {p}", file=sys.stderr)
         except OSError as e:
             print(f"failed to delete {p}: {e}", file=sys.stderr)
+    if blobs:
+        still_linked = {q.resolve() for q in cache.rglob("*") if q.is_symlink()}
+        for b in blobs - still_linked:
+            try:
+                sz = b.stat().st_size
+                b.unlink()
+                freed += sz
+            except OSError as e:
+                print(f"failed to delete {b}: {e}", file=sys.stderr)
     print(f"freed {freed / 1e9:.2f} GB", file=sys.stderr)
     return 0
 
@@ -756,46 +995,27 @@ def _cmd_speculative(args) -> int:
     from pathlib import Path
 
     from .config import resolve_model
-    from .llama_docker import DEFAULT_IMAGE, docker_available, run_tool
+    from .llama_docker import docker_available, render_docker_cmd, run_tool
 
-    if not docker_available():
-        print(
-            "error: speculative decoding delegates to llama-speculative "
-            "in ggml-org/llama.cpp:full. Install Docker first.",
-            file=sys.stderr,
-        )
-        return 2
     # HF refs (`owner/repo:file.gguf` or `hf://...`) are downloaded to the
-    # cache, then bind-mounted into the container like any local path.
+    # cache; run_tool bind-mounts each model's directory into the container.
     target_p = Path(resolve_model(args.model)).resolve()
     draft_p = Path(resolve_model(args.draft)).resolve()
     for label, p in (("target (-m)", target_p), ("draft (-d)", draft_p)):
         if not p.is_file():
             print(f"error: {label} not found: {p}", file=sys.stderr)
             return 2
-    if target_p.parent != draft_p.parent:
-        print("note: target and draft live in different dirs; mounting both", file=sys.stderr)
-
-    mounts = {str(target_p.parent): "/m_target"}
-    if draft_p.parent != target_p.parent:
-        mounts[str(draft_p.parent)] = "/m_draft"
-    target_in_ctr = f"/m_target/{target_p.name}"
-    draft_in_ctr = (
-        f"/m_target/{draft_p.name}"
-        if draft_p.parent == target_p.parent
-        else f"/m_draft/{draft_p.name}"
-    )
 
     forwarded = [
         "-m",
-        target_in_ctr,
+        str(target_p),
         "-md",
-        draft_in_ctr,
+        str(draft_p),
         "-p",
         args.prompt,
         "-n",
         str(args.n_predict),
-        "--draft-max",
+        "--spec-draft-n-max",  # renamed from --draft-max upstream
         str(args.lookahead),
         "-c",
         str(args.ctx),
@@ -803,10 +1023,19 @@ def _cmd_speculative(args) -> int:
     if args.threads:
         forwarded += ["-t", str(args.threads)]
     if getattr(args, "n_gpu_layers", 0):
-        forwarded += ["-ngl", str(args.n_gpu_layers)]
-    return run_tool(
-        "llama-speculative", forwarded, image=args.image or DEFAULT_IMAGE, mounts=mounts
-    )
+        # same offload for the draft, or it silently stays on the CPU
+        forwarded += ["-ngl", str(args.n_gpu_layers), "-ngld", str(args.n_gpu_layers)]
+    if getattr(args, "dry_run", False):
+        print(render_docker_cmd("llama-speculative", forwarded, image=args.image))
+        return 0
+    if not docker_available():
+        print(
+            "error: speculative decoding delegates to llama-speculative "
+            "in ggml-org/llama.cpp:full. Install Docker first.",
+            file=sys.stderr,
+        )
+        return 2
+    return run_tool("llama-speculative", forwarded, image=args.image)
 
 
 def _cmd_embed(args) -> int:
@@ -845,8 +1074,20 @@ def _cmd_embed(args) -> int:
         return [x / s for x in v] if s > 0 else v
 
     out = []
+    pooled_note = False
     for s in sentences:
         v = llm.create_embedding(s)["data"][0]["embedding"]
+        if v and isinstance(v[0], list):
+            # Models without a pooling type in their GGUF (plain LLMs, as
+            # opposed to embedding models) return one vector per token.
+            # Mean-pool them into one sentence vector.
+            if not pooled_note:
+                print(
+                    "[turbocpp] note: model returns per-token embeddings; mean-pooling them",
+                    file=sys.stderr,
+                )
+                pooled_note = True
+            v = [sum(col) / len(v) for col in zip(*v, strict=True)]
         if args.normalize:
             v = _l2_normalize(v)
         out.append({"text": s, "embedding": v})
@@ -906,10 +1147,7 @@ def _cmd_download(args) -> int:
     try:
         from huggingface_hub import hf_hub_download
     except ImportError:
-        print(
-            "needs: pip install 'huggingface_hub<2.0'",
-            file=sys.stderr,
-        )
+        print("needs: pip install huggingface_hub", file=sys.stderr)
         return 2
     from .config import cache_dir
 
@@ -933,12 +1171,19 @@ def _cmd_download(args) -> int:
             file=sys.stderr,
         )
         return 2
-    path = hf_hub_download(
-        repo_id=repo,
-        filename=filename,
-        cache_dir=str(cache),
-        local_dir=str(cache) if args.flat else None,
-    )
+    try:
+        path = hf_hub_download(
+            repo_id=repo,
+            filename=filename,
+            cache_dir=str(cache),
+            local_dir=str(cache) if args.flat else None,
+        )
+    except Exception as e:  # missing repo/file, auth, network, ...
+        msg = str(e).strip().splitlines()[0] if str(e).strip() else ""
+        print(f"error: couldn't download {repo}/{filename}: {type(e).__name__}", file=sys.stderr)
+        if msg:
+            print(f"  {msg}", file=sys.stderr)
+        return 1
     print(path)
     if args.sha256:
         import hashlib
@@ -1087,8 +1332,12 @@ def _cmd_config(args) -> int:
                 import tomllib  # py>=3.11
             except ImportError:
                 import tomli as tomllib  # type: ignore[no-redef]
-            with p.open("rb") as f:
-                tomllib.load(f)  # raises on bad toml
+            try:
+                with p.open("rb") as f:
+                    tomllib.load(f)
+            except (OSError, tomllib.TOMLDecodeError) as e:
+                print(f"error: {p}: {e}", file=sys.stderr)
+                return 1
         print("ok")
         return 0
     raise SystemExit(f"unknown op: {op}")
@@ -1104,7 +1353,7 @@ def _cmd_quickstart(args) -> int:
     try:
         from huggingface_hub import hf_hub_download
     except ImportError:
-        print("needs: pip install 'huggingface_hub<2.0'", file=sys.stderr)
+        print("needs: pip install huggingface_hub", file=sys.stderr)
         return 2
     from .config import cache_dir
 
@@ -1137,8 +1386,9 @@ def _cmd_quickstart(args) -> int:
 
 
 def _cmd_llama_passthrough(args) -> int:
-    """Forward to a binary in ggml-org's official llama.cpp image."""
-    from .llama_docker import DEFAULT_IMAGE, LLAMA_TOOLS, docker_available, run_tool
+    """Forward to a binary in ggml-org's official llama.cpp image. Host
+    paths in the arguments are bind-mounted and rewritten (see llama_docker)."""
+    from .llama_docker import LLAMA_TOOLS, build_docker_cmd, docker_available, run_tool
 
     tool = getattr(args, "_tool", None) or args.tool
     if tool == "--list" or tool == "list":
@@ -1151,35 +1401,27 @@ def _cmd_llama_passthrough(args) -> int:
             file=sys.stderr,
         )
         return 2
-    if not docker_available():
-        print(
-            f"error: `turbocpp {tool}` needs Docker (we delegate to "
-            f"ggml-org/llama.cpp:full). Install Docker Desktop or the "
-            f"`docker` CLI, then re-run.",
-            file=sys.stderr,
-        )
-        return 2
 
+    rest = list(args.rest or [])
+    if rest and rest[0] == "--":
+        rest = rest[1:]
     # Default Q4_K_M when `turbocpp quantize IN OUT` is called with only
     # the two GGUF paths (the third positional is normally the quant type).
-    if tool == "llama-quantize":
-        rest = list(args.rest or [])
-        if rest and rest[0] == "--":
-            rest = rest[1:]
-        # Heuristic: if exactly two non-flag positionals and no -f/-o/etc,
-        # llama-quantize would refuse — append the default type.
-        non_flag = [r for r in rest if not r.startswith("-")]
-        looks_bare = len(non_flag) == 2 and len(rest) == 2
-        if looks_bare:
-            args.rest = rest + ["Q4_K_M"]
-            print("[turbocpp] no quant type given, defaulting to Q4_K_M", file=sys.stderr)
+    if tool == "llama-quantize" and len(rest) == 2 and not any(r.startswith("-") for r in rest):
+        rest.append("Q4_K_M")
+        print("[turbocpp] no quant type given, defaulting to Q4_K_M", file=sys.stderr)
 
     mounts = {}
     for spec in args.mount:
-        if ":" not in spec:
-            print(f"bad --mount {spec!r}; expected host:container", file=sys.stderr)
+        # Split from the right: the host side may contain ':' (C:\models:/models),
+        # and docker's trailing options (:ro, :z) ride along with the target.
+        host, sep, ctr = spec.rpartition(":")
+        if sep and ctr and not ctr.startswith("/") and ":" in host:
+            host, _, target = host.rpartition(":")
+            ctr = f"{target}:{ctr}"
+        if not sep or not host or not ctr.startswith("/"):
+            print(f"bad --mount {spec!r}; expected host_dir:/container/dir[:ro]", file=sys.stderr)
             return 2
-        host, ctr = spec.split(":", 1)
         mounts[host] = ctr
 
     ports = {}
@@ -1194,40 +1436,95 @@ def _cmd_llama_passthrough(args) -> int:
             print(f"bad --port {spec!r}; both sides must be integers", file=sys.stderr)
             return 2
 
-    image = args.image or DEFAULT_IMAGE
-    rest = list(args.rest or [])
-    if rest and rest[0] == "--":
-        rest = rest[1:]
-    return run_tool(
-        tool, rest, image=image, mounts=mounts, ports=ports, interactive=sys.stdin.isatty()
-    )
+    kwargs = dict(image=args.image, mounts=mounts, ports=ports, interactive=sys.stdin.isatty())
+    try:
+        cmd = build_docker_cmd(tool, rest, **kwargs)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if getattr(args, "dry_run", False):
+        import shlex
+
+        print(" ".join(shlex.quote(c) for c in cmd))
+        return 0
+    if not docker_available():
+        print(
+            f"error: `turbocpp {tool}` needs Docker (we delegate to "
+            f"ggml-org/llama.cpp:full). Install Docker Desktop or the "
+            f"`docker` CLI, then re-run.",
+            file=sys.stderr,
+        )
+        return 2
+    return run_tool(tool, rest, **kwargs)
 
 
 def _cmd_pick_wheel(args) -> int:
+    """Print wheel URL(s) on stdout - and nothing else there, so
+    `pip install $(turbocpp pick-wheel)` works. Notes go to stderr."""
     from .cpu_features import (
-        best_wheel_url,
+        CPU_TIER_NAMES,
+        LLAMA_CPP_VERSION,
+        NoWheelError,
         candidate_urls,
         detect_variant,
-        gpu_wheel_url,
+        host_platform,
+        url_exists,
     )
 
-    py_override = getattr(args, "py", None)
-    if py_override:
-        # `--py 3.11` -> "311" (cpu_features expects digits without dot).
-        py_override = py_override.replace(".", "")
+    def note(msg: str) -> None:
+        print(f"# {msg}", file=sys.stderr)
+
+    version = args.version or LLAMA_CPP_VERSION
+    plat = args.platform or host_platform()
+    py_override = args.py.replace(".", "") if args.py else None  # "3.11" -> "311"
+    if args.variant and plat != "linux-x86_64":
+        print(
+            f"error: --variant only applies to linux-x86_64 wheels; {plat} has a single build",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        urls = candidate_urls(
+            variant=args.variant, py_version=py_override, version=version, plat=plat, gpu=args.gpu
+        )
+    except NoWheelError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if not args.all:
+        urls = urls[:1]
+
     if args.gpu:
-        print(f"# gpu backend: {args.gpu}")
-        print(gpu_wheel_url(args.gpu, py_version=py_override))
-        return 0
-    variant_override = getattr(args, "variant", None)
-    if args.all:
-        for u in candidate_urls():
-            print(u)
+        note(f"gpu backend: {args.gpu} ({plat}, llama-cpp-python {version})")
+    elif args.variant:
+        note(f"variant: {args.variant} ({plat}, llama-cpp-python {version})")
+        if args.variant.startswith("basic") and args.variant not in CPU_TIER_NAMES:
+            note(
+                f"{args.variant} isn't a CPU tier pick-wheel knows, so that wheel may not "
+                f"exist (--check verifies). Known tiers: {', '.join(CPU_TIER_NAMES)}"
+            )
+    elif args.platform and args.platform != host_platform():
+        note(f"{plat} wheel; host CPU not probed for a foreign --platform")
     else:
-        v = variant_override or detect_variant()
-        print(f"# variant: {v}")
-        print(best_wheel_url(variant=v, py_version=py_override))
-    return 0
+        note(f"variant: {detect_variant()} ({plat}, llama-cpp-python {version})")
+    if py_override and urls and "py3-none" in urls[0]:
+        note(f"--py ignored: {version} wheels are py3-none (any CPython 3)")
+
+    rc = 0
+    for i, u in enumerate(urls):
+        if args.check:
+            ok = url_exists(u)
+            if ok is False:
+                note(f"missing (404): {u}")
+                rc = rc or (1 if i == 0 else 0)
+                continue
+            if ok is None:
+                note(f"could not verify (network?): {u}")
+                rc = rc or (1 if i == 0 else 0)
+        print(u)
+    return rc
 
 
 def _cmd_serve(args) -> int:
@@ -1279,15 +1576,16 @@ def _cmd_serve(args) -> int:
             file=sys.stderr,
         )
         return 2
-    ms_kwargs: dict = dict(
-        model=model_path,
-        n_ctx=args.ctx,
-        n_threads=args.threads or 0,
-    )
+    ms_kwargs: dict = dict(model=model_path, n_ctx=args.ctx)
+    # ModelSettings requires n_threads >= 1; leave it out for its own
+    # default (half the cores) unless --threads was given.
+    if args.threads > 0:
+        ms_kwargs["n_threads"] = args.threads
     # GPU offload: --n-gpu-layers / -ngl
     ngl = getattr(args, "n_gpu_layers", 0)
     if ngl:
         ms_kwargs["n_gpu_layers"] = ngl
+    ms_kwargs.update(_perf_kwargs(args))
     model_settings = [ModelSettings(**ms_kwargs)]
     app = create_app(
         server_settings=server_settings,
@@ -1334,6 +1632,45 @@ def _ensure_utf8_stdio() -> None:
             pass
 
 
+# `turbocpp <alias> ...` -> llama.cpp tool in the official image.
+_LLAMA_ALIASES = {
+    "convert": ("convert_hf_to_gguf.py", "HF model -> GGUF (delegates to llama.cpp image)"),
+    "quantize": ("llama-quantize", "GGUF -> quantized GGUF"),
+    "perplexity": ("llama-perplexity", "compute perplexity on a corpus"),
+    "imatrix": ("llama-imatrix", "build an importance matrix for K-quants"),
+    "llama-cli": ("llama-cli", "raw llama-cli passthrough"),
+    "llama-bench": ("llama-bench", "official llama.cpp microbench"),
+}
+
+
+def _split_alias_argv(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Split `turbocpp <alias> [turbocpp opts] [--] tool args...`.
+
+    argparse can't do this itself: a REMAINDER positional that comes first
+    refuses to start with an option, so `turbocpp llama-bench -m x.gguf`
+    died with "unrecognized arguments: -m". We peel off the leading
+    turbocpp options and hand the rest to the tool verbatim."""
+    valued = {"--image", "--mount", "--port"}
+    flags = {"--dry-run", "-h", "--help"}
+    head: list[str] = []
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--":
+            i += 1
+            break
+        if t.split("=", 1)[0] in valued:
+            n = 1 if "=" in t else 2
+            head += tokens[i : i + n]
+            i += n
+        elif t in flags:
+            head.append(t)
+            i += 1
+        else:
+            break
+    return head, tokens[i:]
+
+
 def main(argv=None) -> int:
     _ensure_utf8_stdio()
     from . import __version__
@@ -1372,6 +1709,23 @@ def main(argv=None) -> int:
         "--overwrite",
         action="store_true",
         help="allow writing into a non-empty out_dir (default: refuse to clobber)",
+    )
+    pr.add_argument(
+        "--kv-cache",
+        action="store_true",
+        help="also rotate each head's V/O pair so a quantized V cache "
+        "(llama.cpp: -fa on --cache-type-v q8_0) loses less precision",
+    )
+    pr.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="skip the before/after logits self-check (saves two forward passes)",
+    )
+    pr.add_argument(
+        "--tolerance",
+        type=float,
+        default=1e-3,
+        help="max relative logit error the self-check accepts (default: 1e-3)",
     )
     pr.set_defaults(func=_cmd_rotate)
 
@@ -1453,26 +1807,7 @@ def main(argv=None) -> int:
         help="output format: 'text' streams raw tokens, 'jsonl' emits one "
         "JSON line per token (good for piping into jq).",
     )
-    pg.add_argument("--n-batch", type=int, default=0, metavar="N", help="logical batch size")
-    pg.add_argument(
-        "--rope-freq-base",
-        type=float,
-        default=0.0,
-        metavar="F",
-        help="override RoPE base frequency (advanced; 0 = use model's metadata)",
-    )
-    pg.add_argument(
-        "--rope-freq-scale",
-        type=float,
-        default=0.0,
-        metavar="F",
-        help="RoPE frequency scale for context-length stretching",
-    )
-    pg.add_argument(
-        "--flash-attn",
-        action="store_true",
-        help="enable flash attention if the build supports it",
-    )
+    _add_perf_args(pg)
     pg.set_defaults(func=_cmd_generate)
 
     # serve
@@ -1506,6 +1841,7 @@ def main(argv=None) -> int:
         help="offload N transformer layers to GPU (-1 = all). Requires a "
         "GPU-built llama-cpp-python wheel.",
     )
+    _add_perf_args(ps)
     ps.set_defaults(func=_cmd_serve)
 
     # speculative
@@ -1540,6 +1876,9 @@ def main(argv=None) -> int:
         help="forwarded as `-ngl N` to llama-speculative (needs a GPU image, e.g. --image :full-cuda)",
     )
     psp.add_argument("--image", default=None, help="override llama.cpp image tag (e.g. :full-cuda)")
+    psp.add_argument(
+        "--dry-run", action="store_true", help="print the docker command instead of running it"
+    )
     psp.set_defaults(func=_cmd_speculative)
 
     # chat (multi-turn REPL with auto chat template + persistent history)
@@ -1590,6 +1929,7 @@ def main(argv=None) -> int:
         metavar="N",
         help="offload N transformer layers to GPU (-1 = all)",
     )
+    _add_perf_args(pc)
     pc.set_defaults(func=_cmd_chat)
 
     # embed
@@ -1618,6 +1958,7 @@ def main(argv=None) -> int:
         metavar="N",
         help="offload N transformer layers to GPU",
     )
+    _add_perf_args(pe)
     pe.set_defaults(func=_cmd_embed)
 
     # tokenize
@@ -1720,8 +2061,8 @@ def main(argv=None) -> int:
         "tool",
         help="binary name: llama-cli | llama-server | llama-quantize | "
         "llama-perplexity | llama-imatrix | llama-bench | llama-tokenize | "
-        "llama-embedding | llama-export-lora | llama-gguf-split | "
-        "llama-batched-bench | llama-speculative | convert_hf_to_gguf.py",
+        "llama-embedding | llama-gguf-split | llama-batched-bench | "
+        "llama-speculative | llama-completion | convert_hf_to_gguf.py",
     )
     psp_tools.add_argument(
         "rest",
@@ -1739,22 +2080,28 @@ def main(argv=None) -> int:
     psp_tools.add_argument(
         "--port", action="append", default=[], help="host:container port forward, repeatable"
     )
+    psp_tools.add_argument(
+        "--dry-run", action="store_true", help="print the docker command instead of running it"
+    )
     psp_tools.set_defaults(func=_cmd_llama_passthrough)
 
     # convenience aliases for the most-used tools
-    for alias, tool, h in (
-        ("convert", "convert_hf_to_gguf.py", "HF model -> GGUF (delegates to llama.cpp image)"),
-        ("quantize", "llama-quantize", "GGUF -> quantized GGUF"),
-        ("perplexity", "llama-perplexity", "compute perplexity on a corpus"),
-        ("imatrix", "llama-imatrix", "build an importance matrix for K-quants"),
-        ("llama-cli", "llama-cli", "raw llama-cli passthrough"),
-        ("llama-bench", "llama-bench", "official llama.cpp microbench"),
-    ):
-        ap = sub.add_parser(alias, help=h)
-        ap.add_argument("rest", nargs=argparse.REMAINDER)
-        ap.add_argument("--image", default=None)
-        ap.add_argument("--mount", action="append", default=[])
-        ap.add_argument("--port", action="append", default=[])
+    for alias, (tool, h) in _LLAMA_ALIASES.items():
+        ap = sub.add_parser(
+            alias,
+            help=h,
+            description=f"{h}. Options for turbocpp go BEFORE the tool's own arguments; "
+            "host paths in those arguments are mounted into the container automatically.",
+        )
+        ap.add_argument("rest", nargs=argparse.REMAINDER, help=f"arguments for {tool}")
+        ap.add_argument("--image", default=None, help="image or tag, e.g. :full-cuda")
+        ap.add_argument(
+            "--mount", action="append", default=[], help="extra host_dir:/container/dir mount"
+        )
+        ap.add_argument("--port", action="append", default=[], help="host:container port")
+        ap.add_argument(
+            "--dry-run", action="store_true", help="print the docker command instead of running it"
+        )
         ap.set_defaults(func=_cmd_llama_passthrough, _tool=tool)
 
     # pick-wheel
@@ -1762,27 +2109,54 @@ def main(argv=None) -> int:
         "pick-wheel",
         help="print best prebuilt llama-cpp-python wheel URL for this host",
     )
+    from .cpu_features import GPU_VARIANTS, LLAMA_CPP_VERSION, PLATFORMS
+
     pw.add_argument(
         "--all", action="store_true", help="print full fallback ladder, not just the top pick"
     )
     pw.add_argument(
         "--gpu",
-        choices=("cuda12", "cuda11", "vulkan", "rocm", "sycl", "opencl"),
-        help="force a GPU-accelerated variant instead of CPU",
+        choices=GPU_VARIANTS,
+        help="GPU build instead of CPU (cuda12 = cuda12.4; use cuda12.8+ for RTX 50xx). "
+        "Linux: cuda12.x/vulkan/opencl/sycl, Windows: cuda12.4-12.8, macOS arm64: metal",
+    )
+    pw.add_argument(
+        "--platform",
+        choices=tuple(PLATFORMS),
+        help="target another platform, e.g. linux-x86_64 for a Docker image built on a Mac "
+        "(default: this host)",
+    )
+    pw.add_argument(
+        "--version",
+        metavar="X.Y.Z",
+        help=f"llama-cpp-python version (default: {LLAMA_CPP_VERSION})",
     )
     pw.add_argument(
         "--py",
         metavar="X.Y",
-        help="override Python version tag (default: this interpreter's, e.g. 3.12)",
+        help="Python version tag for pre-0.3.20 wheels, which were built per CPython "
+        "(default: this interpreter's). Newer wheels are py3-none.",
     )
     pw.add_argument(
         "--variant",
-        help="force a specific CPU-feature variant tag (skips host probe; e.g. "
-        "basic_avx512_fma_f16c_vnni)",
+        help="force a linux-x86_64 CPU tier instead of probing this host, e.g. "
+        "basic_avx2_fma_f16c (see `--all` for the ladder)",
+    )
+    pw.add_argument(
+        "--check",
+        action="store_true",
+        help="HEAD each URL on the Hub and drop missing ones (needs network; exits 1 "
+        "if the top pick is missing)",
     )
     pw.set_defaults(func=_cmd_pick_wheel)
 
-    args = p.parse_args(argv)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in _LLAMA_ALIASES:
+        head, tail = _split_alias_argv(argv[1:])
+        args = p.parse_args([argv[0], *head])
+        args.rest = tail
+    else:
+        args = p.parse_args(argv)
     return args.func(args)
 
 

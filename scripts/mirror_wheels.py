@@ -1,84 +1,116 @@
-"""One-shot copy of llama-cpp-python wheels from a source HF dataset
-into AIencoder/TurboCpp_Wheels.
+"""Copy llama-cpp-python wheels from one HF dataset into another, keeping
+the `{os}/{arch}/{build}/{version}/` layout `turbocpp pick-wheel` expects.
 
-We renamed the canonical wheel mirror in 0.6.0 but the old dataset still
-holds 8000+ wheels. Rather than re-build them all, this script streams
-selected wheels from old → new without ever touching local disk for the
-big payloads (uses snapshot_download with allow_patterns + upload_folder).
+Point turbocpp at the copy with TURBOCPP_WHEEL_REPO=<dst>.
 
-Usage (set HF_TOKEN with write scope on the destination dataset):
+Usage (HF_TOKEN needs write scope on the destination dataset):
 
-    HF_TOKEN=hf_… python scripts/mirror_wheels.py \\
-        --src AIencoder/llama-cpp-wheels \\
-        --dst AIencoder/TurboCpp_Wheels \\
-        --filter 'llama_cpp_python-0.3.16+basic_avx2_fma_f16c-cp312-cp312-manylinux*' \\
-        --filter 'llama_cpp_python-0.3.16+basic_avx512_*-cp312-cp312-manylinux*'
+    # default: every CPU wheel `pick-wheel` can return for the pinned
+    # llama-cpp-python version, on every platform (~250 MB), into
+    # AIencoder/TurboCpp_Wheels
+    HF_TOKEN=hf_… python scripts/mirror_wheels.py
 
-To copy everything (warning: ~30 GB):
-    HF_TOKEN=hf_… python scripts/mirror_wheels.py --filter '*'
+    # or pick files yourself; globs match the full path or the file name
+    HF_TOKEN=hf_… python scripts/mirror_wheels.py --dst you/llama-wheels \\
+        --filter 'linux/x86_64/cuda12.4/0.3.36/*' \\
+        --filter 'llama_cpp_python-0.3.36+basic_avx2_fma_f16c-*'
 
-This script is idempotent — uploads are skipped when the destination
-already has the same blob hash.
+Wheels are downloaded to a temp dir, then uploaded in one commit. The Hub
+deduplicates content, so re-running only uploads what changed.
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
+import posixpath
 import sys
 import tempfile
+import urllib.parse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+def default_paths(version: str) -> list[str]:
+    """Repo paths of every CPU wheel pick-wheel can hand out for `version`."""
+    from turboquant.cpu_features import PLATFORMS, candidate_urls
+
+    paths: list[str] = []
+    for plat in PLATFORMS:
+        # Start from the top of the ladder so every tier is included.
+        top = "basic_avx512_fma_f16c_vnni_vbmi_bf16_amx" if plat == "linux-x86_64" else None
+        for url in candidate_urls(variant=top, version=version, plat=plat):
+            paths.append(urllib.parse.unquote(url.split("/resolve/main/", 1)[1]))
+    return paths
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser()
-    p.add_argument("--src", default="AIencoder/llama-cpp-wheels", help="source dataset id")
+    from turboquant.cpu_features import DEFAULT_WHEEL_REPO, LLAMA_CPP_VERSION
+
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--src", default=DEFAULT_WHEEL_REPO, help="source dataset id")
     p.add_argument("--dst", default="AIencoder/TurboCpp_Wheels", help="destination dataset id")
     p.add_argument(
         "--filter",
         action="append",
         default=[],
-        help="glob to copy (repeatable). default: cp312 Linux wheels",
+        help="glob over the full repo path or the file name (repeatable). "
+        "default: pick-wheel's CPU wheels for --version",
     )
-    p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--version",
+        default=LLAMA_CPP_VERSION,
+        help=f"llama-cpp-python version for the default selection (default: {LLAMA_CPP_VERSION})",
+    )
+    p.add_argument("--dry-run", action="store_true", help="list what would be copied")
     args = p.parse_args(argv)
-
-    if not args.filter:
-        # Sensible default: every cp312 manylinux x86_64 wheel for the
-        # llama-cpp-python version turbocpp pins. That's the set
-        # `pick-wheel` actually returns URLs for.
-        args.filter = ["llama_cpp_python-0.3.16+*-cp312-cp312-manylinux*.whl"]
-
-    tok = os.environ.get("HF_TOKEN")
-    if not tok:
-        sys.exit("HF_TOKEN env var required (write scope on destination dataset)")
 
     try:
         from huggingface_hub import HfApi, snapshot_download
     except ImportError:
-        sys.exit("pip install 'huggingface_hub<2.0'")
+        sys.exit("pip install huggingface_hub")
+
+    tok = os.environ.get("HF_TOKEN")
+    if not tok and not args.dry_run:
+        sys.exit("HF_TOKEN env var required (write scope on destination dataset)")
 
     api = HfApi(token=tok)
-    print(f"discovering files matching {args.filter} on {args.src} ...")
-    src_files = api.list_repo_files(args.src, repo_type="dataset")
-    import fnmatch
+    print(f"listing {args.src} ...")
+    src_files = set(api.list_repo_files(args.src, repo_type="dataset"))
+    if args.filter:
+        matched = sorted(
+            f
+            for f in src_files
+            if any(
+                fnmatch.fnmatch(f, pat) or fnmatch.fnmatch(posixpath.basename(f), pat)
+                for pat in args.filter
+            )
+        )
+    else:
+        wanted = default_paths(args.version)
+        missing = [f for f in wanted if f not in src_files]
+        for f in missing:
+            print(f"  warning: not in {args.src}: {f}", file=sys.stderr)
+        matched = [f for f in wanted if f in src_files]
 
-    matched = [f for f in src_files if any(fnmatch.fnmatch(f, pat) for pat in args.filter)]
-    print(f"matched {len(matched)} files; will mirror to {args.dst}")
+    print(f"matched {len(matched)} files; mirroring to {args.dst}")
     if args.dry_run:
         for f in matched[:50]:
             print("  ", f)
         if len(matched) > 50:
             print(f"  ... +{len(matched) - 50} more")
         return 0
-
     if not matched:
-        return 0
+        return 1
 
     with tempfile.TemporaryDirectory() as td:
+        # Exact paths as patterns: fetch precisely the matched files.
         local = snapshot_download(
             repo_id=args.src,
             repo_type="dataset",
-            allow_patterns=args.filter,
+            allow_patterns=matched,
             local_dir=td,
             token=tok,
         )
@@ -87,10 +119,10 @@ def main(argv=None) -> int:
             repo_id=args.dst,
             repo_type="dataset",
             folder_path=local,
-            allow_patterns=args.filter,
+            allow_patterns=matched,
             commit_message=f"mirror {len(matched)} wheels from {args.src}",
         )
-    print(f"done. wheels live at https://huggingface.co/datasets/{args.dst}")
+    print(f"done. use them with: TURBOCPP_WHEEL_REPO={args.dst} turbocpp pick-wheel")
     return 0
 
 
