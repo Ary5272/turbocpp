@@ -175,7 +175,13 @@ def _cmd_rotate(args) -> int:
         f"{args.out_dir.name}-Q4_K_M.gguf Q4_K_M"
     )
     if args.kv_cache:
-        print("then run with a quantized V cache, e.g.:  -fa on --cache-type-v q8_0")
+        print(
+            "then run with a quantized V cache, e.g.:  -fa on --cache-type-v q8_0\n"
+            "note: llama.cpp builds with online K/V rotation (ggml-org/llama.cpp#21038, on by\n"
+            "default, e.g. turbocpp's Docker image) cancel --kv-cache: set\n"
+            "LLAMA_ATTN_ROT_DISABLE=1 for them, or rotate without --kv-cache and let\n"
+            "llama.cpp rotate the cache"
+        )
     return 0
 
 
@@ -387,7 +393,8 @@ def _add_perf_args(p: argparse.ArgumentParser) -> None:
         choices=_KV_CACHE_TYPES,
         metavar="TYPE",
         help="KV cache data type for V, e.g. q8_0 (implies --flash-attn). "
-        "Pairs with models rotated by `turbocpp rotate --kv-cache`.",
+        "Pairs with models rotated by `turbocpp rotate --kv-cache` on a llama.cpp "
+        "without online K/V rotation (ggml-org/llama.cpp#21038).",
     )
 
 
@@ -1739,7 +1746,10 @@ def main(argv=None) -> int:
         "--kv-cache",
         action="store_true",
         help="also rotate each head's V/O pair so a quantized V cache "
-        "(llama.cpp: -fa on --cache-type-v q8_0) loses less precision",
+        "(llama.cpp: -fa on --cache-type-v q8_0) loses less precision. Only for a "
+        "llama.cpp that doesn't rotate the cache itself: builds with "
+        "ggml-org/llama.cpp#21038 (e.g. turbocpp's Docker image) do, on by default, "
+        "and cancel this rotation unless run with LLAMA_ATTN_ROT_DISABLE=1",
     )
     pr.add_argument(
         "--no-verify",

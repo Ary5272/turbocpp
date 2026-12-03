@@ -26,8 +26,18 @@ so W_o's input block for query head q must undo that head's D_h.
 Why not K too: llama.cpp caches K *after* RoPE. RoPE rotates channel
 pairs by position-dependent angles and doesn't commute with a Hadamard
 transform, so an offline rotation of W_q/W_k changes Q·Kᵀ. Rotating the
-K cache needs an online transform after RoPE (as QuaRot does), which
-plain llama.cpp doesn't have - so K is left alone here.
+K cache needs an online transform after RoPE (as QuaRot does) - so K is
+left alone here.
+
+Current llama.cpp does that online transform itself: since
+ggml-org/llama.cpp#21038 it Hadamard-rotates a quantized K *and* V cache
+at runtime, on by default (LLAMA_ATTN_ROT_DISABLE=1 turns it off). On
+such builds this offline V rotation is counterproductive: the runtime
+Hadamard lands on top of ours and the two cancel, leaving V unrotated.
+SmolLM2-135M, f16 weights, q4_0 V cache, KLD vs an f16 cache: 0.0035
+with either rotation alone, 0.0054 with neither, and 0.0054 with both.
+Use it only with a llama.cpp that doesn't rotate the cache, or with
+LLAMA_ATTN_ROT_DISABLE=1.
 """
 
 from __future__ import annotations

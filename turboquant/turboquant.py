@@ -354,7 +354,10 @@ def rotate_llama_model(
     """Rotate `model` in place. Returns it for fluent chaining.
 
     `seed` selects the randomized Hadamard H·diag(s) with seeded random
-    signs s; None uses the plain Walsh-Hadamard H. Both are exact.
+    signs s; None uses the plain Walsh-Hadamard H. Both are exact. The
+    default stays None: measured through llama.cpp's quantizers (README,
+    "Measure on your model"), random signs moved quality by a few percent
+    either way, with no consistent direction across models or quant types.
 
     Raises UnsupportedModelError (before touching any weights) for model
     layouts the rotation would silently break."""
