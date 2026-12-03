@@ -513,21 +513,24 @@ back on LLaMA-2-7B.
 > | TinyLlama-1.1B (hidden 2048, `--block 128`, 50×512 tokens) | Q4_0 | 8.16 · 0.0429 | 8.20 · 0.0456 | 8.51 · 0.0800 | 8.46 · 0.0836 ± 0.0017 | 0/3 |
 > |  | Q4_K_M | 8.12 · 0.0336 | 8.31 · 0.0532 | 8.14 · 0.0377 | 8.18 · 0.0422 ± 0.0007 | 0/3 |
 > |  | Q3_K_M | 8.54 · 0.0836 | 8.90 · 0.1191 | 8.67 · 0.0994 | 8.74 · 0.1072 ± 0.0034 | 0/3 |
+> | Qwen2.5-1.5B (hidden 1536, `--block 128`, 50×512 tokens) | Q4_0 | 9.69 · 0.0978 | 9.85 · 0.1298 | 9.94 · 0.1314 | 10.00 · 0.1380 ± 0.0074 | 0/3 |
+> |  | Q4_K_M | 9.31 · 0.0557 | 9.44 · 0.0868 | 9.41 · 0.0672 | 9.39 · 0.0672 ± 0.0012 | 2/3 |
+> |  | Q3_K_M | 10.60 · 0.1831 | 11.16 · 0.2738 | 11.01 · 0.2528 | 11.05 · 0.2569 ± 0.0031 | 0/3 |
 >
 > (wikitext-2 test, ctx 512, `llama-perplexity --kl-divergence` against the
 > unrotated f16 model, which every rotated f16 model matches to a KL
-> divergence of at most 3·10⁻⁶. Random H: seeds 0–4, or 0–2 for the 1B models,
-> perplexity averaged too. Rotated models are quantized with
+> divergence of at most 3·10⁻⁶. Random H: seeds 0–4, or 0–2 for TinyLlama and
+> Qwen2.5-1.5B, perplexity averaged too. Rotated models are quantized with
 > `--token-embedding-type` set to the type llama.cpp gives the original's
 > embedding.)
 >
 > - **Random signs aren't the fix.** Against the plain Hadamard they moved
->   the KL divergence by −8% to +14% (per seed), more often up than down:
->   every seed was worse on TinyLlama at all three quant types and on
->   Qwen2.5-0.5B at Q4_0, every seed better on Qwen2.5-0.5B at Q4_K_M. None
->   got back to the unrotated model. `rotate` keeps the plain Hadamard as the
->   default; `--seed N` is exact too, and a given seed always produces the
->   same model.
+>   the KL divergence by −8% to +14% per seed, and only 12 of the 38 seeded
+>   runs came out ahead: every seed was worse on TinyLlama at all three quant
+>   types and on both Qwen2.5 models at Q4_0, every seed better on
+>   Qwen2.5-0.5B at Q4_K_M. None got back to the unrotated model. `rotate`
+>   keeps the plain Hadamard as the default; `--seed N` is exact too, and a
+>   given seed always produces the same model.
 > - **Why rotation loses here: it undoes how these models silence a few
 >   outlier channels.** The rotation is only exact once each RMSNorm's `γ`
 >   is folded into the next linear (`W ← W·diag(γ)`). In the original model

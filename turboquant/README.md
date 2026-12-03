@@ -171,17 +171,20 @@ from the f16 model, lower is better.
 | TinyLlama-1.1B | Q4_0 | 0.0429 | 0.0456 | 0.0800 | 0.0836 |
 |  | Q4_K_M | 0.0336 | 0.0532 | 0.0377 | 0.0422 |
 |  | Q3_K_M | 0.0836 | 0.1191 | 0.0994 | 0.1072 |
+| Qwen2.5-1.5B | Q4_0 | 0.0978 | 0.1298 | 0.1314 | 0.1380 |
+|  | Q4_K_M | 0.0557 | 0.0868 | 0.0672 | 0.0672 |
+|  | Q3_K_M | 0.1831 | 0.2738 | 0.2528 | 0.2569 |
 
 Rotation was exact (the rotated f16 models match the original to a KL
 divergence of at most 3·10⁻⁶) but quantized worse than the unrotated
 model for every model and quant type, and random signs (`--seed`) didn't
 change that: against the plain Hadamard they moved the KL divergence by
-−8% to +14% per seed, more often up than down. Two things cost quality:
-folding RMSNorm `γ` into the weights, which the rotation needs, and
-spreading the few "massive activation" channels the original weights
-ignore across whole blocks. A full-width Hadamard (TinyLlama, 2048)
-landed in the same range as the 128-wide one. Perplexities, seed spreads and the
-analysis are in the main README's
+−8% to +14% per seed, and only 12 of 38 seeded runs came out ahead. Two
+things cost quality: folding RMSNorm `γ` into the weights, which the
+rotation needs, and spreading the few "massive activation" channels the
+original weights ignore across whole blocks. A full-width Hadamard
+(TinyLlama, 2048) landed in the same range as the 128-wide one.
+Perplexities, seed spreads and the analysis are in the main README's
 [Measure on your model](../README.md#does-this-run-faster-than-stock-llamacpp)
 note.
 
