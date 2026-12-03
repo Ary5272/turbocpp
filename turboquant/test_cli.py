@@ -744,26 +744,37 @@ def test_docker_cmd_maps_kl_divergence_logits_file(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "fmt",
-    [["-o", "json"], ["--output", "csv"], ["--output=md"], ["-oe", "jsonl"], ["--output-err=sql"]],
+    "argv",
+    [
+        # llama-bench's -o/-oe pick the format of its results, not a file.
+        ["llama-bench", "-o", "json"],
+        ["llama-bench", "--output", "csv"],
+        ["llama-bench", "--output=md"],
+        ["llama-bench", "-oe", "jsonl"],
+        ["llama-bench", "--output-err=sql"],
+        ["llama-imatrix", "--output-format", "dat"],
+        ["llama-batched-bench", "--output-format=jsonl"],
+        ["llama-embedding", "--embd-output-format", "json"],
+        ["llama-server", "--reasoning-format", "none"],
+    ],
     ids=" ".join,
 )
-def test_docker_cmd_keeps_llama_bench_output_format(fmt, tmp_path, monkeypatch):
-    """llama-bench's -o/--output and -oe/--output-err take a format word
-    (csv|json|jsonl|md|sql), not a file: it is passed on as given and adds
-    no mount, even with a file of that name in the cwd. (llama-bench itself
-    rejects the `--output=md` form; that error is its to report.)"""
+def test_docker_cmd_keeps_format_words(argv, tmp_path, monkeypatch):
+    """A format word is passed on as given and adds no mount, even with a
+    file of that name in the cwd. (llama-bench itself rejects the
+    `--output=md` form; that error is its to report.)"""
     monkeypatch.delenv("MODELS_DIR", raising=False)
     from turboquant.llama_docker import build_docker_cmd, container_path
 
+    tool, *fmt = argv
     real = tmp_path.resolve()
     (real / "models").mkdir()
     (real / "models" / "m.gguf").write_bytes(b"GGUF")
-    for name in ("csv", "json", "jsonl", "md", "sql"):
+    for name in ("csv", "json", "jsonl", "md", "sql", "dat", "none"):
         (real / name).write_text("")
     monkeypatch.chdir(real)
     ctr = container_path(real / "models")
-    cmd = build_docker_cmd("llama-bench", ["-m", "models/m.gguf", *fmt])
+    cmd = build_docker_cmd(tool, ["-m", "models/m.gguf", *fmt])
     assert cmd[-2 - len(fmt) :] == ["-m", f"{ctr}/m.gguf", *fmt]
     assert _volumes(cmd) == [f"{real / 'models'}:{ctr}"]
 

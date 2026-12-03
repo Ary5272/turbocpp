@@ -45,8 +45,10 @@ from `git tag` + commit subjects (see `scripts/gen_changelog.sh`).
 - `llama-bench -o json` (or `--output json`) passes the output format
   through unchanged; it was rewritten into a host path
   (`-o /host/<cwd>/json`), which llama-bench rejected, and the current
-  directory was mounted for nothing. `-oe` / `--output-err` are likewise
-  left alone, even when a file of that name exists.
+  directory was mounted for nothing. Other format words are likewise left
+  alone even when a file of that name exists: llama-bench's `-oe` /
+  `--output-err`, `--output-format` (`imatrix`, `llama-batched-bench`),
+  `--embd-output-format` and `--reasoning-format`.
 - `rotate --kv-cache` now warns that a llama.cpp with online K/V rotation
   (ggml-org/llama.cpp#21038, on by default, e.g. turbocpp's Docker image)
   cancels it: set `LLAMA_ATTN_ROT_DISABLE=1`, or skip `--kv-cache` and let
