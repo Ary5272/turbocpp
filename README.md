@@ -540,12 +540,12 @@ back on LLaMA-2-7B.
 >   0.000–0.309), and for K-quants, which can't represent the near-zero
 >   columns a tiny `γ` leaves (Q4_0 rounds them to exactly 0). The rotation
 >   then spreads each "massive activation" channel across its block, where
->   ordinary nonzero weights read it: TinyLlama's channels 624 and 1661 reach
->   600–800× the residual RMS, its attention norms give channel 624 a `γ` of
->   ≈0, and its Q4_0 KL divergence goes from 0.046 (fold only) to 0.080. For
->   K-quants the rotation wins back part of what folding cost, but on none of
->   these models all of it. A full-width (2048) Hadamard on TinyLlama, plain
->   or seeded, landed in the same range (Q4_0: 0.076–0.086).
+>   ordinary nonzero weights read it: TinyLlama's channels 624 and 1661 peak
+>   at about 790× and 570× the residual RMS, its attention norms give channel
+>   624 a `γ` of ≈0, and its Q4_0 KL divergence goes from 0.046 (fold only) to
+>   0.080. For K-quants the rotation wins back part of what folding cost, but
+>   on none of these models all of it. A full-width (2048) Hadamard on
+>   TinyLlama, plain or seeded, landed in the same range (Q4_0: 0.076–0.086).
 >
 > Compare both versions on your model before you ship one:
 >
