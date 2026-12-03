@@ -66,8 +66,8 @@ LLAMA_TOOLS = (
     "convert_hf_to_gguf.py",
 )
 
-# Flags whose value is free text, never a path - left untouched even if a
-# file of that name happens to exist.
+# Flags whose value is free text or a format word, never a path - left
+# untouched even if a file of that name happens to exist.
 _TEXT_FLAGS = frozenset(
     {
         "-p",
@@ -96,6 +96,9 @@ _TEXT_FLAGS = frozenset(
         "--hf-token",
         "-mu",
         "--model-url",
+        "--output-format",  # llama-imatrix: gguf|dat, llama-batched-bench: md|jsonl
+        "--embd-output-format",  # llama-embedding: array|json|json+|raw
+        "--reasoning-format",  # llama-cli/-completion/-server: none|deepseek|...
     }
 )
 # Flags whose value is an output file that may not exist yet. (llama-perplexity
