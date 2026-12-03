@@ -16,8 +16,12 @@ Attention is linear in V, so softmax(QKᵀ/√d)·(V H)·(W_o H)ᵀ equals the
 original output exactly (H Hᵀ = I), with no runtime support needed - but
 the cache now holds Gaussianized V, which quantizes with less error. It
 composes with apply_residual_rotation() (that one rotates the other axis
-of the same matrices) and works with grouped-query attention, because
-every head uses the same H.
+of the same matrices).
+
+With a seed, each KV head h gets its own randomized Hadamard H·D_h
+(D_h = diag of seeded ±1 signs, fresh per layer and head). Under
+grouped-query attention query head q reads KV head q // (n_heads / n_kv),
+so W_o's input block for query head q must undo that head's D_h.
 
 Why not K too: llama.cpp caches K *after* RoPE. RoPE rotates channel
 pairs by position-dependent angles and doesn't commute with a Hadamard
@@ -30,12 +34,38 @@ from __future__ import annotations
 
 import torch
 
-from .hadamard import block_hadamard_inplace
+from .hadamard import block_hadamard_inplace, random_signs
 from .turboquant import UnsupportedModelError, _attn, _attn_in_projs, _attn_o, _layers
+
+# random_signs() stream for layer i's V/O signs is (_VO_STREAM, i); the
+# residual-stream signs use the root stream ().
+_VO_STREAM = 1
 
 
 def _largest_pow2_divisor(n: int) -> int:
     return n & -n
+
+
+def _vo_signs(
+    layer_idx: int, v_rows: int, o_cols: int, head_dim: int, seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sign vectors for W_v's output rows (one D_h per KV head) and W_o's
+    input columns (per query head: the D_h of the KV head it reads)."""
+    if v_rows % head_dim or o_cols % head_dim:
+        raise UnsupportedModelError(
+            f"layer {layer_idx}: V/O widths {v_rows}/{o_cols} aren't multiples of "
+            f"head_dim {head_dim}"
+        )
+    n_kv, n_heads = v_rows // head_dim, o_cols // head_dim
+    if n_heads % n_kv:
+        raise UnsupportedModelError(
+            f"layer {layer_idx}: {n_heads} query heads don't split evenly over {n_kv} KV heads"
+        )
+    v = random_signs(v_rows, seed, stream=(_VO_STREAM, layer_idx)).view(n_kv, head_dim)
+    # Query head q reads KV head q // group: HF's repeat_kv and llama.cpp's
+    # GQA broadcast both lay the heads out this way.
+    kv_of_q = torch.arange(n_heads) // (n_heads // n_kv)
+    return v.reshape(-1), v[kv_of_q].reshape(-1)
 
 
 def _head_layout(model, layer) -> tuple[int | None, int | None, int]:
@@ -56,11 +86,12 @@ def _head_layout(model, layer) -> tuple[int | None, int | None, int]:
 
 
 @torch.no_grad()
-def rotate_kv_for_cache_quant(model, block_size: int | None = None) -> int:
+def rotate_kv_for_cache_quant(model, block_size: int | None = None, seed: int | None = None) -> int:
     """Rotate every layer's V/O pair (see module docstring). Returns the
     block size used: by default the largest power of 2 dividing head_dim
     (head_dim itself for LLaMA-style models). A block must not straddle
-    two heads, so an explicit block_size has to divide head_dim."""
+    two heads, so an explicit block_size has to divide head_dim. `seed`
+    selects randomized Hadamards (per layer and KV head); None, plain H."""
     used = None
     for i, layer in enumerate(_layers(model)):
         n_heads, n_kv, head_dim = _head_layout(model, layer)
@@ -80,10 +111,15 @@ def rotate_kv_for_cache_quant(model, block_size: int | None = None) -> int:
             if v.weight.shape[0] != start + n_kv * head_dim:
                 raise UnsupportedModelError(f"layer {i}: unexpected fused qkv shape")
             rows = slice(start, None)
-        block_hadamard_inplace(v.weight.data[rows], axis=0, block=blk)
+        o = _attn_o(layer)
+        v_signs = o_signs = None
+        if seed is not None:
+            v_rows = v.weight.data[rows].shape[0]
+            v_signs, o_signs = _vo_signs(i, v_rows, o.weight.shape[1], head_dim, seed)
+        block_hadamard_inplace(v.weight.data[rows], axis=0, block=blk, signs=v_signs)
         if getattr(v, "bias", None) is not None:
-            block_hadamard_inplace(v.bias.data[rows].view(1, -1), axis=-1, block=blk)
-        block_hadamard_inplace(_attn_o(layer).weight.data, axis=-1, block=blk)
+            block_hadamard_inplace(v.bias.data[rows].view(1, -1), axis=-1, block=blk, signs=v_signs)
+        block_hadamard_inplace(o.weight.data, axis=-1, block=blk, signs=o_signs)
         used = blk
     if used is None:
         raise UnsupportedModelError("model has no transformer blocks")

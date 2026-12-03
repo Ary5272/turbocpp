@@ -721,6 +721,25 @@ def test_docker_cmd_path_rewrite_rules(tmp_path, monkeypatch):
     assert _volumes(cmd) == [f"{real}:/models"]
 
 
+def test_docker_cmd_maps_kl_divergence_logits_file(tmp_path, monkeypatch):
+    """`perplexity --kl-divergence-base f` writes f (it doesn't exist yet,
+    and has no telltale suffix); with --kl-divergence it reads it back."""
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    from turboquant.llama_docker import build_docker_cmd, container_path
+
+    real = tmp_path.resolve()
+    (real / "m.gguf").write_bytes(b"GGUF")
+    monkeypatch.chdir(real)
+    ctr = container_path(real)
+    cmd = build_docker_cmd("llama-perplexity", ["-m", "m.gguf", "--kl-divergence-base", "b.kld"])
+    assert cmd[-2:] == ["--kl-divergence-base", f"{ctr}/b.kld"]
+    (real / "b.kld").write_bytes(b"_logits_")
+    cmd = build_docker_cmd(
+        "llama-perplexity", ["-m", "m.gguf", "--kl-divergence-base=b.kld", "--kl-divergence"]
+    )
+    assert cmd[-2:] == [f"--kl-divergence-base={ctr}/b.kld", "--kl-divergence"]
+
+
 def test_docker_cmd_refuses_to_mount_filesystem_root():
     from turboquant.llama_docker import map_host_paths
 

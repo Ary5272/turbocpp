@@ -90,6 +90,19 @@ def _source_tokenizer_files(model_ref: str) -> list[Path]:
     return found if any(f.name in core for f in found) else []
 
 
+def _rotation_seed(value: str) -> int | None:
+    """`--seed` value: a non-negative int, or 'none' for the plain Hadamard."""
+    if value.strip().lower() == "none":
+        return None
+    try:
+        seed = int(value)
+    except ValueError:
+        seed = -1
+    if seed < 0:
+        raise argparse.ArgumentTypeError(f"expected an integer >= 0 or 'none', got {value!r}")
+    return seed
+
+
 def _cmd_rotate(args) -> int:
     try:
         import torch
@@ -122,11 +135,14 @@ def _cmd_rotate(args) -> int:
         sys.exit(f"error: can't rotate this model: {e}")
 
     ref = None if args.no_verify else _probe_logits(model, torch)
-    print(f"rotating with block_size={args.block} (fuse_norms={not args.no_fuse}) ...")
+    signs = "plain Hadamard" if args.seed is None else f"random signs, seed {args.seed}"
+    print(f"rotating with block_size={args.block}, {signs} (fuse_norms={not args.no_fuse}) ...")
     try:
-        rotate_llama_model(model, block_size=args.block, fuse_norms=not args.no_fuse)
+        rotate_llama_model(
+            model, block_size=args.block, fuse_norms=not args.no_fuse, seed=args.seed
+        )
         if args.kv_cache:
-            blk = rotate_kv_for_cache_quant(model)
+            blk = rotate_kv_for_cache_quant(model, seed=args.seed)
             print(f"rotated V/O per attention head (block {blk}) for V-cache quantization")
     except ValueError as e:  # e.g. hidden size not divisible by --block
         sys.exit(f"error: {e}")
@@ -1702,6 +1718,15 @@ def main(argv=None) -> int:
     )
     pr.add_argument("out_dir", type=Path, help="output directory")
     pr.add_argument("--block", type=int, default=128, help="Hadamard block size (power of 2)")
+    pr.add_argument(
+        "--seed",
+        type=_rotation_seed,
+        default=None,
+        metavar="N|none",
+        help="flip the hidden channels' signs with seeded random +-1 before each Hadamard "
+        "(randomized Hadamard H*diag(s), as in QuaRot); 'none' = plain Walsh-Hadamard "
+        "(default: none). Every seed is exact; the same seed gives the same output",
+    )
     pr.add_argument(
         "--no-fuse", action="store_true", help="skip RMSNorm gamma -> linear fusion (debug)"
     )
