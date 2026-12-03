@@ -518,11 +518,11 @@ back on LLaMA-2-7B.
 > |  | Q3_K_M | 10.60 · 0.1831 | 11.16 · 0.2738 | 11.01 · 0.2528 | 11.05 · 0.2569 ± 0.0031 | 0/3 |
 >
 > (wikitext-2 test, ctx 512, `llama-perplexity --kl-divergence` against the
-> unrotated f16 model, which every rotated f16 model matches to a KL
-> divergence of at most 3·10⁻⁶. Random H: seeds 0–4, or 0–2 for TinyLlama and
-> Qwen2.5-1.5B, perplexity averaged too. Rotated models are quantized with
-> `--token-embedding-type` set to the type llama.cpp gives the original's
-> embedding.)
+> unrotated f16 model. Rotated f16 models, checked with plain H and seed 0 on
+> each model, match it to a KL divergence of at most 3·10⁻⁶. Random H: seeds
+> 0–4, or 0–2 for TinyLlama and Qwen2.5-1.5B, perplexity averaged too.
+> Rotated models are quantized with `--token-embedding-type` set to the type
+> llama.cpp gives the original's embedding.)
 >
 > - **Random signs aren't the fix.** Against the plain Hadamard they moved
 >   the KL divergence by −8% to +14% per seed, and only 12 of the 38 seeded
