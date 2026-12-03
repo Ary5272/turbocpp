@@ -722,8 +722,9 @@ def test_docker_cmd_path_rewrite_rules(tmp_path, monkeypatch):
 
 
 def test_docker_cmd_maps_kl_divergence_logits_file(tmp_path, monkeypatch):
-    """`perplexity --kl-divergence-base f` writes f (it doesn't exist yet,
-    and has no telltale suffix); with --kl-divergence it reads it back."""
+    """`perplexity --kl-divergence-base f` (alias --save-all-logits) writes f
+    (it doesn't exist yet, and has no telltale suffix); with --kl-divergence
+    it reads it back."""
     monkeypatch.delenv("MODELS_DIR", raising=False)
     from turboquant.llama_docker import build_docker_cmd, container_path
 
@@ -733,11 +734,56 @@ def test_docker_cmd_maps_kl_divergence_logits_file(tmp_path, monkeypatch):
     ctr = container_path(real)
     cmd = build_docker_cmd("llama-perplexity", ["-m", "m.gguf", "--kl-divergence-base", "b.kld"])
     assert cmd[-2:] == ["--kl-divergence-base", f"{ctr}/b.kld"]
+    cmd = build_docker_cmd("llama-perplexity", ["-m", "m.gguf", "--save-all-logits", "b.kld"])
+    assert cmd[-2:] == ["--save-all-logits", f"{ctr}/b.kld"]
     (real / "b.kld").write_bytes(b"_logits_")
     cmd = build_docker_cmd(
         "llama-perplexity", ["-m", "m.gguf", "--kl-divergence-base=b.kld", "--kl-divergence"]
     )
     assert cmd[-2:] == [f"--kl-divergence-base={ctr}/b.kld", "--kl-divergence"]
+
+
+@pytest.mark.parametrize(
+    "fmt",
+    [["-o", "json"], ["--output", "csv"], ["--output=md"], ["-oe", "jsonl"], ["--output-err=sql"]],
+    ids=" ".join,
+)
+def test_docker_cmd_keeps_llama_bench_output_format(fmt, tmp_path, monkeypatch):
+    """llama-bench's -o/--output and -oe/--output-err take a format word
+    (csv|json|jsonl|md|sql), not a file: it is passed on as given and adds
+    no mount, even with a file of that name in the cwd. (llama-bench itself
+    rejects the `--output=md` form; that error is its to report.)"""
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    from turboquant.llama_docker import build_docker_cmd, container_path
+
+    real = tmp_path.resolve()
+    (real / "models").mkdir()
+    (real / "models" / "m.gguf").write_bytes(b"GGUF")
+    for name in ("csv", "json", "jsonl", "md", "sql"):
+        (real / name).write_text("")
+    monkeypatch.chdir(real)
+    ctr = container_path(real / "models")
+    cmd = build_docker_cmd("llama-bench", ["-m", "models/m.gguf", *fmt])
+    assert cmd[-2 - len(fmt) :] == ["-m", f"{ctr}/m.gguf", *fmt]
+    assert _volumes(cmd) == [f"{real / 'models'}:{ctr}"]
+
+
+@pytest.mark.parametrize("tool", ["llama-imatrix", "llama-cli"])
+def test_docker_cmd_still_maps_output_file_flags(tool, tmp_path, monkeypatch):
+    """Where -o / --output / --output-file name a file (llama-imatrix,
+    llama-cli), a new one is still mounted and rewritten, suffix or not."""
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    from turboquant.llama_docker import build_docker_cmd, container_path
+
+    real = tmp_path.resolve()
+    monkeypatch.chdir(real)
+    ctr = container_path(real)
+    cmd = build_docker_cmd(tool, ["-o", "out.gguf"])
+    assert cmd[-2:] == ["-o", f"{ctr}/out.gguf"]
+    assert _volumes(cmd) == [f"{real}:{ctr}"]
+    # The words that are llama-bench formats are file names here.
+    cmd = build_docker_cmd(tool, ["--output", "json", "--output-file=md"])
+    assert cmd[-3:] == ["--output", f"{ctr}/json", f"--output-file={ctr}/md"]
 
 
 def test_docker_cmd_refuses_to_mount_filesystem_root():

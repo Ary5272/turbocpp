@@ -39,9 +39,14 @@ from `git tag` + commit subjects (see `scripts/gen_changelog.sh`).
   failures print a short error.
 - Python 3.10: `tomli` is now a declared dependency (with an older
   huggingface_hub every config-reading command crashed).
-- `perplexity --kl-divergence-base FILE` mounts the logits file into the
-  container (it was passed through unmapped, so llama-perplexity couldn't
-  write it).
+- `perplexity --kl-divergence-base FILE` (or its alias `--save-all-logits`)
+  mounts the logits file into the container (it was passed through
+  unmapped, so llama-perplexity couldn't write it).
+- `llama-bench -o json` (or `--output json`) passes the output format
+  through unchanged; it was rewritten into a host path
+  (`-o /host/<cwd>/json`), which llama-bench rejected, and the current
+  directory was mounted for nothing. `-oe` / `--output-err` are likewise
+  left alone, even when a file of that name exists.
 - `rotate --kv-cache` now warns that a llama.cpp with online K/V rotation
   (ggml-org/llama.cpp#21038, on by default, e.g. turbocpp's Docker image)
   cancels it: set `LLAMA_ATTN_ROT_DISABLE=1`, or skip `--kv-cache` and let

@@ -99,8 +99,16 @@ _TEXT_FLAGS = frozenset(
     }
 )
 # Flags whose value is an output file that may not exist yet. (llama-perplexity
-# writes --kl-divergence-base without --kl-divergence and reads it with it.)
-_OUTPUT_FLAGS = frozenset({"-o", "--outfile", "--output", "--output-file", "--kl-divergence-base"})
+# writes --kl-divergence-base, alias --save-all-logits, without --kl-divergence
+# and reads it with it.)
+_OUTPUT_FLAGS = frozenset(
+    {"-o", "--outfile", "--output", "--output-file", "--kl-divergence-base", "--save-all-logits"}
+)
+# Extra text flags for one tool, overriding _OUTPUT_FLAGS: llama-bench's
+# -o/-oe choose the format (csv|json|jsonl|md|sql) it prints results in.
+_TOOL_TEXT_FLAGS: Mapping[str, frozenset[str]] = {
+    "llama-bench": frozenset({"-o", "--output", "-oe", "--output-err"}),
+}
 # A bare argument with one of these suffixes whose directory exists is
 # treated as an output path (e.g. llama-quantize's positional output).
 _OUTPUT_SUFFIXES = frozenset(
@@ -200,15 +208,18 @@ def _host_path(value: str, *, output_hint: bool) -> Path | None:
 
 
 def map_host_paths(
-    args: Sequence[str], *, skip_prefixes: Sequence[str] = ()
+    args: Sequence[str], *, skip_prefixes: Sequence[str] = (), tool: str = ""
 ) -> tuple[list[str], list[str]]:
     """Rewrite host paths in `args` to container paths.
 
     Returns (new_args, host_dirs_to_mount). Values under one of
     `skip_prefixes` (container paths the caller already mounted, like
-    /models) are left alone. Raises ValueError for a path whose directory
-    is a filesystem root - we won't bind-mount all of `/` into a container."""
+    /models) are left alone. `tool`, the binary `args` are for, selects its
+    own flag meanings (llama-bench's `-o json` is a format, not a file).
+    Raises ValueError for a path whose directory is a filesystem root - we
+    won't bind-mount all of `/` into a container."""
     skip = tuple(s.rstrip("/") for s in skip_prefixes if s)
+    text_flags = _TEXT_FLAGS | _TOOL_TEXT_FLAGS.get(tool, frozenset())
 
     def under_skip(v: str) -> bool:
         return any(v == s or v.startswith(s + "/") for s in skip)
@@ -233,12 +244,12 @@ def map_host_paths(
 
     prev = ""
     for a in args:
-        if prev in _TEXT_FLAGS:
+        if prev in text_flags:
             out.append(a)
         elif a.startswith("-") and "=" in a:
             flag, _, value = a.partition("=")
             out.append(
-                a if flag in _TEXT_FLAGS else f"{flag}={convert(value, flag in _OUTPUT_FLAGS)}"
+                a if flag in text_flags else f"{flag}={convert(value, flag in _OUTPUT_FLAGS)}"
             )
         else:
             out.append(convert(a, prev in _OUTPUT_FLAGS))
@@ -277,7 +288,7 @@ def build_docker_cmd(
 
     fwd = list(args)
     if map_paths:
-        fwd, host_dirs = map_host_paths(fwd, skip_prefixes=targets)
+        fwd, host_dirs = map_host_paths(fwd, skip_prefixes=targets, tool=tool)
         vols += [(d, container_path(d)) for d in host_dirs if (d, container_path(d)) not in vols]
     # Port forwarding only reaches a server that listens on all interfaces.
     if tool == "llama-server" and ports and not any(a.split("=", 1)[0] == "--host" for a in fwd):
