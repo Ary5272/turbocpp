@@ -123,6 +123,9 @@ an f16 cache, with f16 weights and a q4_0 V cache (`-fa on -ctv q4_0`):
 | SmolLM2-135M, no `--kv-cache` (50 chunks) | 0.00353 | 0.00540 |
 | SmolLM2-135M, `--kv-cache` | 0.00542 | 0.00353 |
 | SmolLM2-135M, `--kv-cache --seed 0 / 1 / 2` | — | 0.00353 / 0.00344 / 0.00356 |
+| Qwen2.5-0.5B, no `--kv-cache` (50 chunks) | 0.00488 | 0.00739 |
+| Qwen2.5-0.5B, `--kv-cache` | 0.00740 | 0.00471 |
+| Qwen2.5-0.5B, `--kv-cache --seed 0 / 1` | — | 0.00469 / 0.00451 |
 
 K stays as it is: llama.cpp caches K *after* RoPE, which doesn't commute
 with a Hadamard transform, so an offline rotation of `W_q`/`W_k` would
@@ -163,16 +166,22 @@ from the f16 model, lower is better.
 |---|---|---|---|---|---|
 | SmolLM2-135M | Q4_0 | 0.2213 | 0.4118 | 0.4191 | 0.4124 |
 |  | Q4_K_M | 0.0498 | 0.0652 | 0.0627 | 0.0657 |
-| Qwen2.5-0.5B | Q4_0 | 0.1312 | 0.2276 | 0.1652 | 0.1706 |
-|  | Q4_K_M | 0.0322 | 0.0478 | 0.0382 | 0.0353 |
+| Qwen2.5-0.5B | Q4_0 | 0.1312 | 0.2276 | 0.1652 | 0.1704 |
+|  | Q4_K_M | 0.0322 | 0.0478 | 0.0382 | 0.0358 |
+| TinyLlama-1.1B | Q4_0 | 0.0429 | 0.0456 | 0.0800 | 0.0836 |
+|  | Q4_K_M | 0.0336 | 0.0532 | 0.0377 | 0.0422 |
+|  | Q3_K_M | 0.0836 | 0.1191 | 0.0994 | 0.1072 |
 
 Rotation was exact (the rotated f16 models match the original to a KL
-divergence of 3·10⁻⁶) but quantized worse than the unrotated model for
-every model and quant type, and random signs (`--seed`) didn't change
-that: against the plain Hadamard they moved the KL divergence by a few
-percent either way, with no consistent direction. The cause is the
-RMSNorm `γ` folding the rotation needs. Perplexities, seed spreads and
-the analysis are in the main README's
+divergence of at most 3·10⁻⁶) but quantized worse than the unrotated
+model for every model and quant type, and random signs (`--seed`) didn't
+change that: against the plain Hadamard they moved the KL divergence by
+−8% to +14% per seed, more often up than down. Two things cost quality:
+folding RMSNorm `γ` into the weights, which the rotation needs, and
+spreading the few "massive activation" channels the original weights
+ignore across whole blocks. A full-width Hadamard (TinyLlama, 2048)
+landed in the same range as the 128-wide one. Perplexities, seed spreads and the
+analysis are in the main README's
 [Measure on your model](../README.md#does-this-run-faster-than-stock-llamacpp)
 note.
 

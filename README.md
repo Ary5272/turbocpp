@@ -508,33 +508,41 @@ back on LLaMA-2-7B.
 > |---|---|---|---|---|---|---|
 > | SmolLM2-135M (hidden 576, `--block 64`, 100×512 tokens) | Q4_0 | 20.86 · 0.2213 | 25.09 · 0.4118 | 25.74 · 0.4191 | 25.39 · 0.4124 ± 0.0124 | 4/5 |
 > |  | Q4_K_M | 17.42 · 0.0498 | 17.79 · 0.0652 | 17.85 · 0.0627 | 17.81 · 0.0657 ± 0.0028 | 1/5 |
-> | Qwen2.5-0.5B (hidden 896, `--block 128`, 100×512 tokens) | Q4_0 | 15.82 · 0.1312 | 17.29 · 0.2276 | 16.08 · 0.1652 | 16.33 · 0.1706 ± 0.0027 | 0/4 |
-> |  | Q4_K_M | 14.36 · 0.0322 | 14.62 · 0.0478 | 14.43 · 0.0382 | 14.43 · 0.0353 ± 0.0003 | 3/3 |
+> | Qwen2.5-0.5B (hidden 896, `--block 128`, 100×512 tokens) | Q4_0 | 15.82 · 0.1312 | 17.29 · 0.2276 | 16.08 · 0.1652 | 16.34 · 0.1704 ± 0.0024 | 0/5 |
+> |  | Q4_K_M | 14.36 · 0.0322 | 14.62 · 0.0478 | 14.43 · 0.0382 | 14.45 · 0.0358 ± 0.0007 | 5/5 |
+> | TinyLlama-1.1B (hidden 2048, `--block 128`, 50×512 tokens) | Q4_0 | 8.16 · 0.0429 | 8.20 · 0.0456 | 8.51 · 0.0800 | 8.46 · 0.0836 ± 0.0017 | 0/3 |
+> |  | Q4_K_M | 8.12 · 0.0336 | 8.31 · 0.0532 | 8.14 · 0.0377 | 8.18 · 0.0422 ± 0.0007 | 0/3 |
+> |  | Q3_K_M | 8.54 · 0.0836 | 8.90 · 0.1191 | 8.67 · 0.0994 | 8.74 · 0.1072 ± 0.0034 | 0/3 |
 >
 > (wikitext-2 test, ctx 512, `llama-perplexity --kl-divergence` against the
 > unrotated f16 model, which every rotated f16 model matches to a KL
-> divergence of 3·10⁻⁶. Random H: seeds 0–4, or 0–2 for the 1B models,
+> divergence of at most 3·10⁻⁶. Random H: seeds 0–4, or 0–2 for the 1B models,
 > perplexity averaged too. Rotated models are quantized with
 > `--token-embedding-type` set to the type llama.cpp gives the original's
 > embedding.)
 >
 > - **Random signs aren't the fix.** Against the plain Hadamard they moved
->   the KL divergence by a few percent, in a direction that changes with the
->   model and the quant type (Qwen2.5-0.5B: every seed worse at Q4_0 and
->   better at Q4_K_M; SmolLM2 mostly the other way round), and they never
->   closed the gap to the unrotated model. So `rotate` keeps the plain
->   Hadamard as its default; `--seed N` is exact too, and a seed always
->   gives the same model.
-> - **The loss comes from folding `γ`.** The rotation is only exact once each
->   RMSNorm's `γ` is folded into the next linear (`W ← W·diag(γ)`), and
->   folding alone ("fold γ only") loses about as much as the rotated model
->   (SmolLM2) or more (Qwen2.5). In the original model `γ_j` scales channel
->   j's quantization error on its way out; folded, every input channel of a
->   weight block gets the same error, including channels where a tiny `γ`
->   was hiding large activations (SmolLM2's layer-0 `γ` spans 0.000–0.309).
->   A Hadamard makes the weight blocks rounder, which lowers the error per
->   weight, but the output error still scales roughly with the total
->   activation energy, which no rotation changes, random signs included.
+>   the KL divergence by −8% to +14% (per seed), more often up than down:
+>   every seed was worse on TinyLlama at all three quant types and on
+>   Qwen2.5-0.5B at Q4_0, every seed better on Qwen2.5-0.5B at Q4_K_M. None
+>   got back to the unrotated model. `rotate` keeps the plain Hadamard as the
+>   default; `--seed N` is exact too, and a given seed always produces the
+>   same model.
+> - **Why rotation loses here: it undoes how these models silence a few
+>   outlier channels.** The rotation is only exact once each RMSNorm's `γ`
+>   is folded into the next linear (`W ← W·diag(γ)`). In the original model
+>   `γ_j` scales channel j's quantization error before it meets the
+>   activation; folded, every input channel of a weight block gets the same
+>   error. That's costly when `γ` is very uneven (SmolLM2's layer-0 `γ` spans
+>   0.000–0.309), and for K-quants, which can't represent the near-zero
+>   columns a tiny `γ` leaves (Q4_0 rounds them to exactly 0). The rotation
+>   then spreads each "massive activation" channel across its block, where
+>   ordinary nonzero weights read it: TinyLlama's channels 624 and 1661 reach
+>   600–800× the residual RMS, its attention norms give channel 624 a `γ` of
+>   ≈0, and its Q4_0 KL divergence goes from 0.046 (fold only) to 0.080. For
+>   K-quants the rotation wins back part of what folding cost, but on none of
+>   these models all of it. A full-width (2048) Hadamard on TinyLlama, plain
+>   or seeded, landed in the same range (Q4_0: 0.076–0.086).
 >
 > Compare both versions on your model before you ship one:
 >
@@ -580,6 +588,9 @@ from an f16 cache, with f16 weights and a q4_0 V cache (`-fa on -ctv q4_0`):
 | SmolLM2-135M, no `--kv-cache` (50 chunks) | 0.00353 | 0.00540 |
 | SmolLM2-135M, `--kv-cache` | 0.00542 | 0.00353 |
 | SmolLM2-135M, `--kv-cache --seed 0 / 1 / 2` | — | 0.00353 / 0.00344 / 0.00356 |
+| Qwen2.5-0.5B, no `--kv-cache` (50 chunks) | 0.00488 | 0.00739 |
+| Qwen2.5-0.5B, `--kv-cache` | 0.00740 | 0.00471 |
+| Qwen2.5-0.5B, `--kv-cache --seed 0 / 1` | — | 0.00469 / 0.00451 |
 
 K can't be rotated offline: llama.cpp caches K *after* RoPE, and RoPE
 doesn't commute with a Hadamard transform, so rotating `W_k` would change
