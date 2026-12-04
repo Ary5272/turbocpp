@@ -111,7 +111,14 @@ def test_each_subcommand_has_help(sub):
     assert e.value.code == 0, f"{sub} --help exited {e.value.code}"
 
 
-def test_pick_wheel_returns_url(capsys):
+@pytest.fixture
+def clean_wheel_env(monkeypatch):
+    """Wheel URLs honor HF_ENDPOINT / TURBOCPP_WHEEL_REPO; pin the defaults."""
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.delenv("TURBOCPP_WHEEL_REPO", raising=False)
+
+
+def test_pick_wheel_returns_url(capsys, clean_wheel_env):
     from turboquant.cli import main
 
     rc = main(["pick-wheel"])
@@ -121,48 +128,323 @@ def test_pick_wheel_returns_url(capsys):
     assert ".whl" in out
 
 
-def test_pick_wheel_gpu_cuda(capsys):
+def test_pick_wheel_stdout_is_only_urls(capsys, clean_wheel_env):
+    """`pip install $(turbocpp pick-wheel)` must see nothing but URLs on
+    stdout - the variant note used to be printed there and pip choked on '#'."""
     from turboquant.cli import main
 
-    rc = main(["pick-wheel", "--gpu", "cuda12"])
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "cuda12" in out
+    for argv in (
+        ["pick-wheel"],
+        ["pick-wheel", "--all"],
+        ["pick-wheel", "--gpu", "cuda12", "--platform", "linux-x86_64"],
+    ):
+        assert main(argv) == 0
+        captured = capsys.readouterr()
+        lines = captured.out.splitlines()
+        assert lines, argv
+        assert all(ln.startswith("https://") and ln.endswith(".whl") for ln in lines), lines
+        assert captured.err.startswith("#")
 
 
-def test_pick_wheel_py_override(capsys):
+def test_pick_wheel_gpu_cuda(capsys, clean_wheel_env):
     from turboquant.cli import main
 
-    rc = main(["pick-wheel", "--py", "3.11"])
+    rc = main(["pick-wheel", "--gpu", "cuda12", "--platform", "linux-x86_64"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "cp311-cp311" in out
+    assert "/linux/x86_64/cuda12.4/" in out
+    assert "%2Bcu124_" in out
 
 
-def test_pick_wheel_variant_override(capsys):
+def test_pick_wheel_gpu_unavailable_on_platform(capsys):
     from turboquant.cli import main
 
-    rc = main(["pick-wheel", "--variant", "basic_avx2"])
+    rc = main(["pick-wheel", "--gpu", "vulkan", "--platform", "windows-x86_64"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "no vulkan wheels for windows-x86_64" in captured.err
+
+
+def test_pick_wheel_py_override(capsys, clean_wheel_env):
+    """--py only matters for pre-0.3.20 wheels, which were built per CPython."""
+    from turboquant.cli import main
+
+    rc = main(["pick-wheel", "--py", "3.11", "--version", "0.3.16", "--platform", "linux-x86_64"])
+    assert rc == 0
+    assert "-cp311-cp311-" in capsys.readouterr().out
+
+    rc = main(["pick-wheel", "--py", "3.11", "--platform", "linux-x86_64"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "-py3-none-" in captured.out
+    assert "--py ignored" in captured.err
+
+
+def test_pick_wheel_variant_override(capsys, clean_wheel_env):
+    from turboquant.cli import main
+
+    rc = main(["pick-wheel", "--variant", "basic_avx2_fma_f16c", "--platform", "linux-x86_64"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "basic_avx2" in out
+    assert "/cpu-avx2-fma-f16c/" in out
+    assert "%2Bbasic_avx2_fma_f16c-" in out
     # Should not contain a more aggressive variant tag.
     assert "basic_avx512" not in out
+
+
+def test_pick_wheel_variant_rejected_off_linux_x86(capsys):
+    from turboquant.cli import main
+
+    rc = main(["pick-wheel", "--variant", "basic_avx2_fma_f16c", "--platform", "macos-arm64"])
+    assert rc == 2
+    assert "only applies to linux-x86_64" in capsys.readouterr().err
+
+
+def test_pick_wheel_all_with_variant_is_ladder_from_there(capsys, clean_wheel_env):
+    from turboquant.cli import main
+    from turboquant.cpu_features import CPU_TIER_NAMES
+
+    rc = main(
+        ["pick-wheel", "--all", "--variant", "basic_avx512_fma_f16c", "--platform", "linux-x86_64"]
+    )
+    assert rc == 0
+    lines = capsys.readouterr().out.splitlines()
+    start = CPU_TIER_NAMES.index("basic_avx512_fma_f16c")
+    assert len(lines) == len(CPU_TIER_NAMES) - start
+    assert "%2Bbasic_avx512_fma_f16c-" in lines[0]
+    assert "%2Bbasic-" in lines[-1]
+
+
+def test_pick_wheel_check_drops_missing(capsys, monkeypatch, clean_wheel_env):
+    import turboquant.cpu_features as cf
+    from turboquant.cli import main
+
+    monkeypatch.setattr(cf, "url_exists", lambda url, timeout=10.0: "%2Bbasic-" in url)
+    rc = main(["pick-wheel", "--check", "--all", "--platform", "linux-x86_64"])
+    assert rc == 1  # top pick "missing"
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [
+        ln for ln in captured.out.splitlines() if "%2Bbasic-" in ln
+    ]
+    assert "missing (404)" in captured.err
+
+    monkeypatch.setattr(cf, "url_exists", lambda url, timeout=10.0: True)
+    assert main(["pick-wheel", "--check", "--platform", "linux-x86_64"]) == 0
 
 
 # ---------------------------------------------------------------------------
 # cpu_features
 # ---------------------------------------------------------------------------
-def test_cpu_features_url_format():
+def test_cpu_features_url_format(clean_wheel_env):
     from turboquant.cpu_features import best_wheel_url, candidate_urls
 
     url = best_wheel_url()
     assert url.startswith("https://huggingface.co/datasets/AIencoder/")
     assert "TurboCpp_Wheels" in url or "llama-cpp-wheels" in url
-    assert re.search(r"cp3\d+", url), "Python version tag missing"
+    assert re.search(r"-(py3-none|cp3\d+-cp3\d+)-", url), "Python tag missing"
     assert url.endswith(".whl")
     # Ladder is nonempty + the first entry equals the chosen one
     assert candidate_urls()[0] == url
+
+
+@pytest.mark.parametrize(
+    "plat, expected",
+    [
+        (
+            "linux-x86_64",
+            "linux/x86_64/cpu-avx2-fma-f16c/0.3.36/"
+            "llama_cpp_python-0.3.36%2Bbasic_avx2_fma_f16c-py3-none-manylinux_2_31_x86_64.whl",
+        ),
+        (
+            "linux-aarch64",
+            "linux/aarch64/cpu/0.3.36/llama_cpp_python-0.3.36-py3-none-"
+            "manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+        ),
+        (
+            "windows-x86_64",
+            "windows/x86_64/cpu/0.3.36/llama_cpp_python-0.3.36-py3-none-win_amd64.whl",
+        ),
+        (
+            "macos-arm64",
+            "macos/arm64/metal/0.3.36/llama_cpp_python-0.3.36-py3-none-macosx_11_0_arm64.whl",
+        ),
+    ],
+)
+def test_wheel_url_matches_mirror_layout(plat, expected, clean_wheel_env, monkeypatch):
+    """Paths as they exist in AIencoder/llama-cpp-wheels (checked by hand
+    against the dataset; `turbocpp pick-wheel --check` re-verifies live)."""
+    import turboquant.cpu_features as cf
+
+    # A foreign --platform gets the platform's default build, not a host probe.
+    monkeypatch.setattr(cf, "host_platform", lambda: "linux-riscv64")
+    url = cf.best_wheel_url(plat=plat, version="0.3.36")
+    assert (
+        url == "https://huggingface.co/datasets/AIencoder/llama-cpp-wheels/resolve/main/" + expected
+    )
+
+
+@pytest.mark.parametrize(
+    "backend, plat, fragment",
+    [
+        (
+            "cuda12",
+            "linux-x86_64",
+            "/cuda12.4/0.3.36/llama_cpp_python-0.3.36%2Bcu124_avx2_fma_f16c-",
+        ),
+        (
+            "cuda12.8",
+            "linux-x86_64",
+            "/cuda12.8/0.3.36/llama_cpp_python-0.3.36%2Bcu128_avx2_fma_f16c-",
+        ),
+        ("vulkan", "linux-x86_64", "/vulkan/0.3.36/llama_cpp_python-0.3.36%2Bvulkan-py3-none-"),
+        (
+            "cuda12.6",
+            "windows-x86_64",
+            "/cuda12.6/0.3.36/llama_cpp_python-0.3.36%2Bcu126-py3-none-win",
+        ),
+        ("metal", "macos-arm64", "/macos/arm64/metal/0.3.36/"),
+    ],
+)
+def test_gpu_wheel_url_layout(backend, plat, fragment, clean_wheel_env, monkeypatch):
+    import turboquant.cpu_features as cf
+
+    monkeypatch.setattr(cf, "host_platform", lambda: "linux-riscv64")
+    assert fragment in cf.gpu_wheel_url(backend, plat=plat, version="0.3.36")
+
+
+def test_pre_0320_wheels_are_per_cpython(clean_wheel_env):
+    from turboquant.cpu_features import best_wheel_url
+
+    url = best_wheel_url(
+        variant="basic_avx2_fma_f16c", py_version="3.12", version="0.3.16", plat="linux-x86_64"
+    )
+    assert url.endswith(
+        "/cpu-avx2-fma-f16c/0.3.16/"
+        "llama_cpp_python-0.3.16%2Bbasic_avx2_fma_f16c-cp312-cp312-manylinux_2_31_x86_64.whl"
+    )
+
+
+def test_wheel_repo_env_override(monkeypatch):
+    from turboquant.cpu_features import best_wheel_url
+
+    monkeypatch.setenv("TURBOCPP_WHEEL_REPO", "someone/my-mirror")
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.example/")
+    url = best_wheel_url(plat="windows-x86_64")
+    assert url.startswith(
+        "https://hf-mirror.example/datasets/someone/my-mirror/resolve/main/windows/"
+    )
+
+
+@pytest.mark.parametrize(
+    "flags, tier",
+    [
+        (set(), "basic_avx2_fma_f16c"),  # unreadable flags: assume a modern CPU
+        ({"sse4_2"}, "basic"),
+        ({"avx"}, "basic_avx"),
+        ({"avx", "f16c"}, "basic_avx_f16c"),
+        ({"avx", "avx2", "fma"}, "basic_avx"),  # AVX2 without F16C is rare; fall back safely
+        ({"avx", "avx2", "fma", "f16c"}, "basic_avx2_fma_f16c"),
+        ({"avx", "avx2", "fma", "f16c", "avx_vnni"}, "basic_avx2_fma_f16c_avxvnni"),
+        # Cascade Lake: AVX-512 + VNNI but no VBMI -> the plain AVX-512 build.
+        (
+            {
+                "avx",
+                "avx2",
+                "fma",
+                "f16c",
+                "avx512f",
+                "avx512cd",
+                "avx512vl",
+                "avx512dq",
+                "avx512bw",
+                "avx512_vnni",
+            },
+            "basic_avx512_fma_f16c",
+        ),
+        # Ice Lake / Zen 4, spelled the way /proc/cpuinfo spells it
+        # (`avx512vbmi` has no underscore, `avx512_vnni` does).
+        (
+            {
+                "avx",
+                "avx2",
+                "fma",
+                "f16c",
+                "avx512f",
+                "avx512cd",
+                "avx512vl",
+                "avx512dq",
+                "avx512bw",
+                "avx512_vnni",
+                "avx512vbmi",
+            },
+            "basic_avx512_fma_f16c_vnni_vbmi",
+        ),
+        # Sapphire Rapids.
+        (
+            {
+                "avx",
+                "avx2",
+                "fma",
+                "f16c",
+                "avx512f",
+                "avx512cd",
+                "avx512vl",
+                "avx512dq",
+                "avx512bw",
+                "avx512_vnni",
+                "avx512vbmi",
+                "avx512_bf16",
+                "amx_tile",
+                "amx_int8",
+                "amx_bf16",
+            },
+            "basic_avx512_fma_f16c_vnni_vbmi_bf16_amx",
+        ),
+        # py-cpuinfo spelling (no underscores) works too.
+        (
+            {
+                "avx",
+                "avx2",
+                "fma",
+                "f16c",
+                "avx512f",
+                "avx512cd",
+                "avx512vl",
+                "avx512dq",
+                "avx512bw",
+                "avx512vnni",
+                "avx512vbmi",
+            },
+            "basic_avx512_fma_f16c_vnni_vbmi",
+        ),
+        # Xeon Phi: AVX-512F without BW/VL/DQ can't run the AVX-512 builds.
+        ({"avx", "avx2", "fma", "f16c", "avx512f", "avx512cd"}, "basic_avx2_fma_f16c"),
+    ],
+)
+def test_cpu_tier_detection(flags, tier):
+    from turboquant.cpu_features import detect_cpu_tier
+
+    assert detect_cpu_tier(flags) == tier
+
+
+def test_detected_tiers_are_all_published():
+    """Every tier detection can return must map to a real build folder."""
+    from turboquant.cpu_features import CPU_TIER_NAMES, wheel_url
+
+    for tier in CPU_TIER_NAMES:
+        url = wheel_url(tier, plat="linux-x86_64", version="0.3.36")
+        folder = url.split("/linux/x86_64/")[1].split("/")[0]
+        assert folder == ("cpu" if tier == "basic" else "cpu-" + tier[6:].replace("_", "-"))
+
+
+def test_intel_mac_has_no_prebuilt_wheel(monkeypatch):
+    import turboquant.cpu_features as cf
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    with pytest.raises(cf.NoWheelError, match="macos-x86_64"):
+        cf.best_wheel_url()
 
 
 def test_cpu_features_invalid_gpu_raises():
@@ -370,6 +652,160 @@ def test_run_tool_rejects_unknown():
 
     with pytest.raises(ValueError):
         run_tool("not-a-tool", [])
+
+
+def test_docker_cmd_bypasses_tools_sh_entrypoint(monkeypatch):
+    """The `full` image's ENTRYPOINT is tools.sh, which exits 0 on an
+    unknown first arg - so the tool must be the entrypoint itself."""
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    from turboquant.llama_docker import DEFAULT_IMAGE, build_docker_cmd
+
+    cmd = build_docker_cmd("llama-bench", ["--help"])
+    i = cmd.index("--entrypoint")
+    assert cmd[i : i + 4] == ["--entrypoint", "/app/llama-bench", DEFAULT_IMAGE, "--help"]
+
+    cmd = build_docker_cmd("convert_hf_to_gguf.py", ["--help"])
+    i = cmd.index("--entrypoint")
+    assert cmd[i : i + 5] == [
+        "--entrypoint",
+        "python3",
+        DEFAULT_IMAGE,
+        "/app/convert_hf_to_gguf.py",
+        "--help",
+    ]
+
+
+def _volumes(cmd):
+    return [cmd[i + 1] for i, c in enumerate(cmd) if c == "-v"]
+
+
+def test_docker_cmd_mounts_and_rewrites_host_paths(tmp_path, monkeypatch):
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    from turboquant.llama_docker import build_docker_cmd, container_path
+
+    real = tmp_path.resolve()
+    (real / "in.gguf").write_bytes(b"GGUF")
+    monkeypatch.chdir(real)
+    # relative input, absolute output that doesn't exist yet, quant type
+    cmd = build_docker_cmd("llama-quantize", ["in.gguf", str(real / "out.gguf"), "Q4_K_M"])
+    ctr = container_path(real)
+    assert _volumes(cmd) == [f"{real}:{ctr}"]
+    assert cmd[-3:] == [f"{ctr}/in.gguf", f"{ctr}/out.gguf", "Q4_K_M"]
+
+
+def test_docker_cmd_path_rewrite_rules(tmp_path, monkeypatch):
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    from turboquant.llama_docker import build_docker_cmd, container_path
+
+    real = tmp_path.resolve()
+    (real / "m.gguf").write_bytes(b"GGUF")
+    (real / "hf-model").mkdir()
+    monkeypatch.chdir(real)
+    ctr = container_path(real)
+
+    # Prompt text is never treated as a path, even if such a file exists.
+    cmd = build_docker_cmd("llama-cli", ["-m", "m.gguf", "-p", "m.gguf", "-n", "8"])
+    assert cmd[-6:] == ["-m", f"{ctr}/m.gguf", "-p", "m.gguf", "-n", "8"]
+
+    # --flag=value form, and an extension-less output after -o.
+    cmd = build_docker_cmd(
+        "convert_hf_to_gguf.py", ["hf-model", f"--outfile={real / 'x.gguf'}", "-o", "prefix"]
+    )
+    assert cmd[-4:] == [f"{ctr}/hf-model", f"--outfile={ctr}/x.gguf", "-o", f"{ctr}/prefix"]
+    # hf-model/ is inside the cwd mount, so only one volume.
+    assert _volumes(cmd) == [f"{real}:{ctr}"]
+
+    # Paths under an explicit mount target are the user's business.
+    cmd = build_docker_cmd("llama-cli", ["-m", "/models/x.gguf"], mounts={str(real): "/models"})
+    assert cmd[-2:] == ["-m", "/models/x.gguf"]
+    assert _volumes(cmd) == [f"{real}:/models"]
+
+
+def test_docker_cmd_maps_kl_divergence_logits_file(tmp_path, monkeypatch):
+    """`perplexity --kl-divergence-base f` writes f (it doesn't exist yet,
+    and has no telltale suffix); with --kl-divergence it reads it back."""
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    from turboquant.llama_docker import build_docker_cmd, container_path
+
+    real = tmp_path.resolve()
+    (real / "m.gguf").write_bytes(b"GGUF")
+    monkeypatch.chdir(real)
+    ctr = container_path(real)
+    cmd = build_docker_cmd("llama-perplexity", ["-m", "m.gguf", "--kl-divergence-base", "b.kld"])
+    assert cmd[-2:] == ["--kl-divergence-base", f"{ctr}/b.kld"]
+    (real / "b.kld").write_bytes(b"_logits_")
+    cmd = build_docker_cmd(
+        "llama-perplexity", ["-m", "m.gguf", "--kl-divergence-base=b.kld", "--kl-divergence"]
+    )
+    assert cmd[-2:] == [f"--kl-divergence-base={ctr}/b.kld", "--kl-divergence"]
+
+
+def test_docker_cmd_refuses_to_mount_filesystem_root():
+    from turboquant.llama_docker import map_host_paths
+
+    with pytest.raises(ValueError, match="filesystem root"):
+        map_host_paths([os.path.abspath(os.sep) + "turbocpp-nonexistent-out.gguf"])
+
+
+def test_docker_cmd_gpu_image_shorthand(monkeypatch):
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    from turboquant.llama_docker import build_docker_cmd, resolve_image
+
+    assert resolve_image(":full-cuda") == "ghcr.io/ggml-org/llama.cpp:full-cuda"
+    assert resolve_image(None) == resolve_image("") == "ghcr.io/ggml-org/llama.cpp:full"
+    cmd = build_docker_cmd("llama-bench", [], image=":full-cuda")
+    assert cmd[cmd.index("--gpus") + 1] == "all"
+    assert "ghcr.io/ggml-org/llama.cpp:full-cuda" in cmd
+    assert "--gpus" not in build_docker_cmd("llama-bench", [])
+
+
+def test_docker_cmd_server_listens_on_all_interfaces_when_published(monkeypatch):
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    from turboquant.llama_docker import build_docker_cmd
+
+    cmd = build_docker_cmd("llama-server", ["--port", "8080"], ports={8080: 8080})
+    assert cmd[-2:] == ["--host", "0.0.0.0"]
+    cmd = build_docker_cmd("llama-server", ["--host=127.0.0.1"], ports={8080: 8080})
+    assert cmd[-1] == "--host=127.0.0.1"
+
+
+def test_quantize_dry_run_needs_no_docker(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    import shutil as _shutil
+
+    from turboquant.cli import main
+    from turboquant.llama_docker import container_path
+
+    monkeypatch.setattr(_shutil, "which", lambda name: None)  # no docker on PATH
+    real = tmp_path.resolve()
+    (real / "in.gguf").write_bytes(b"GGUF")
+    rc = main(
+        [
+            "quantize",
+            "--dry-run",
+            "--mount",
+            f"{real}:/data:ro",
+            str(real / "in.gguf"),
+            str(real / "out.gguf"),
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "defaulting to Q4_K_M" in captured.err
+    out = captured.out.strip()
+    assert out.startswith("docker run --rm")
+    assert "--entrypoint /app/llama-quantize" in out
+    assert out.endswith(f"{container_path(real)}/out.gguf Q4_K_M") or out.endswith(
+        f"{container_path(real)}/out.gguf' Q4_K_M"
+    )
+    assert f"{real}:/data:ro" in out or f"'{real}:/data:ro'" in out
+
+
+def test_llama_passthrough_bad_mount(capsys):
+    from turboquant.cli import main
+
+    assert main(["quantize", "--dry-run", "--mount", "nocolon", "a", "b"]) == 2
+    assert "bad --mount" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -608,7 +1044,7 @@ def test_config_loads_and_overrides(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 # Apple Silicon / arm64 detection
 # ---------------------------------------------------------------------------
-def test_apple_silicon_returns_metal_variant(monkeypatch):
+def test_apple_silicon_returns_metal_variant(monkeypatch, clean_wheel_env):
     import turboquant.cpu_features as cf
 
     monkeypatch.setattr(sys, "platform", "darwin")
@@ -616,22 +1052,24 @@ def test_apple_silicon_returns_metal_variant(monkeypatch):
     assert cf.detect_variant() == "metal"
     # Wheel URL should include the arm64 mac platform tag.
     url = cf.best_wheel_url()
+    assert "/macos/arm64/metal/" in url
     assert "macosx_11_0_arm64" in url
     # Candidate ladder is just the one entry on non-x86.
     assert cf.candidate_urls() == [url]
 
 
-def test_linux_aarch64_returns_neon(monkeypatch):
+def test_linux_aarch64_uses_generic_cpu_build(monkeypatch, clean_wheel_env):
+    """The mirror has a single aarch64 build (no NEON/SVE split)."""
     import turboquant.cpu_features as cf
 
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr("platform.machine", lambda: "aarch64")
-    monkeypatch.setattr(cf, "_cpu_flags", lambda: set())
-    assert cf.detect_variant() == "neon"
-    monkeypatch.setattr(cf, "_cpu_flags", lambda: {"sve"})
-    assert cf.detect_variant() == "neon_sve"
     monkeypatch.setattr(cf, "_cpu_flags", lambda: {"sve2"})
-    assert cf.detect_variant() == "neon_sve2"
+    assert cf.detect_variant() == "cpu"
+    url = cf.best_wheel_url()
+    assert "/linux/aarch64/cpu/" in url
+    assert url.endswith("manylinux2014_aarch64.manylinux_2_17_aarch64.whl")
+    assert cf.candidate_urls() == [url]
 
 
 # ---------------------------------------------------------------------------
@@ -1119,3 +1557,268 @@ def test_resolve_model_hf_ref_calls_hf_hub_download(monkeypatch, tmp_path):
     assert calls["filename"] == "tinyllama-Q4_K_M.gguf"
     assert "turbocpp/models" in calls["cache_dir"].replace("\\", "/")
     assert out == str(tmp_path / "fake.gguf")
+
+
+# ---------------------------------------------------------------------------
+# runtime commands against a stub llama_cpp
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def fake_llama(monkeypatch, tmp_path):
+    """Install a stub `llama_cpp` module. Its Llama records the kwargs it was
+    built with in `state["kwargs"]` and serves canned outputs from `state`.
+    Yields (model_path, state)."""
+    import types
+
+    state: dict = {"kwargs": None}
+
+    class FakeLlama:
+        def __init__(self, **kw):
+            state["kwargs"] = kw
+
+        def __call__(self, prompt, stream=False, **kw):
+            if stream:
+                return iter(state["stream"])
+            return state["completion"]
+
+        def create_embedding(self, text):
+            return {"data": [{"embedding": state["embedding"]}]}
+
+        def create_chat_completion(self, messages, **kw):
+            state.setdefault("chat_calls", []).append([dict(m) for m in messages])
+            reply = state["replies"].pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return iter(
+                [{"choices": [{"delta": {"role": "assistant"}}]}]
+                + [{"choices": [{"delta": {"content": piece}}]} for piece in reply]
+                + [{"choices": [{"delta": {}, "finish_reason": "stop"}]}]
+            )
+
+    mod = types.ModuleType("llama_cpp")
+    mod.Llama = FakeLlama  # type: ignore[attr-defined]
+    mod.LlamaGrammar = object  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "llama_cpp", mod)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"")
+    return str(model), state
+
+
+def _stream_chunk(text, finish=None):
+    return {"choices": [{"text": text, "finish_reason": finish}]}
+
+
+def test_generate_counts_tokens_not_the_finish_chunk(fake_llama, capsys):
+    from turboquant.cli import main
+
+    model, state = fake_llama
+    state["stream"] = [_stream_chunk("Hello"), _stream_chunk(" world"), _stream_chunk("", "length")]
+    assert main(["generate", "-m", model, "-p", "hi", "-n", "2"]) == 0
+    out, err = capsys.readouterr()
+    assert out.startswith("Hello world")
+    assert "[2 tokens in" in err
+
+
+def test_generate_logprobs_with_numpy_floats(fake_llama, capsys):
+    np = pytest.importorskip("numpy")
+    from turboquant.cli import main
+
+    model, state = fake_llama
+    state["completion"] = {
+        "choices": [
+            {
+                "text": " Paris",
+                "logprobs": {"top_logprobs": [{" Paris": np.float32(-0.25)}]},
+            }
+        ],
+        "usage": {"completion_tokens": 1},
+    }
+    assert main(["generate", "-m", model, "-p", "hi", "--logprobs", "1"]) == 0
+    err = capsys.readouterr().err
+    assert '" Paris": -0.25' in err
+    assert state["kwargs"]["logits_all"] is True
+
+
+def test_embed_mean_pools_per_token_embeddings(fake_llama, capsys):
+    import json
+
+    from turboquant.cli import main
+
+    model, state = fake_llama
+    state["embedding"] = [[1.0, 2.0], [3.0, 6.0]]  # one vector per token
+    assert main(["embed", "-m", model, "--text", "hi", "--format", "jsonl"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["embedding"] == [2.0, 4.0]
+    assert "mean-pooling" in err
+
+    state["embedding"] = [3.0, 4.0]  # already pooled
+    assert main(["embed", "-m", model, "--text", "hi", "--format", "jsonl", "--normalize"]) == 0
+    assert json.loads(capsys.readouterr().out)["embedding"] == [0.6, 0.8]
+
+
+def test_perf_flags_reach_llama(fake_llama, capsys):
+    from turboquant.cli import main
+
+    model, state = fake_llama
+    state["stream"] = [_stream_chunk("x")]
+    argv = ["generate", "-m", model, "-p", "hi", "--n-batch", "64", "--cache-type-v", "q8_0"]
+    assert main(argv) == 0
+    kw = state["kwargs"]
+    assert kw["n_batch"] == 64
+    assert kw["type_v"] == 8  # GGML_TYPE_Q8_0
+    # llama.cpp only supports a quantized V cache with flash attention on.
+    assert kw["flash_attn"] is True
+    assert "flash attention" in capsys.readouterr().err
+
+    assert main(["generate", "-m", model, "-p", "hi", "--cache-type-k", "q4_0"]) == 0
+    assert state["kwargs"]["type_k"] == 2 and "flash_attn" not in state["kwargs"]
+
+
+def test_serve_leaves_threads_to_llama_cpp_by_default(fake_llama, monkeypatch):
+    """ModelSettings rejects n_threads=0, which `serve` used to pass when
+    --threads wasn't given."""
+    import types
+
+    model, _ = fake_llama
+    seen: dict = {}
+
+    def settings_cls(name):
+        def init(self, **kw):
+            seen[name] = kw
+
+        return type(name, (), {"__init__": init})
+
+    settings = types.ModuleType("llama_cpp.server.settings")
+    settings.ModelSettings = settings_cls("ModelSettings")  # type: ignore[attr-defined]
+    settings.ServerSettings = settings_cls("ServerSettings")  # type: ignore[attr-defined]
+    app = types.ModuleType("llama_cpp.server.app")
+    app.create_app = lambda **kw: "app"  # type: ignore[attr-defined]
+    uvicorn = types.ModuleType("uvicorn")
+    uvicorn.run = lambda app, **kw: seen.setdefault("run", kw)  # type: ignore[attr-defined]
+    for name, m in (
+        ("llama_cpp.server", types.ModuleType("llama_cpp.server")),
+        ("llama_cpp.server.settings", settings),
+        ("llama_cpp.server.app", app),
+        ("uvicorn", uvicorn),
+    ):
+        monkeypatch.setitem(sys.modules, name, m)
+
+    from turboquant.cli import main
+
+    assert main(["serve", "-m", model, "-q", "--flash-attn"]) == 0
+    assert "n_threads" not in seen["ModelSettings"]
+    assert seen["ModelSettings"]["flash_attn"] is True
+
+    assert main(["serve", "-m", model, "-q", "--threads", "3"]) == 0
+    assert seen["ModelSettings"]["n_threads"] == 3
+
+
+def test_chat_repl_commands_and_recovery(fake_llama, monkeypatch, capsys, tmp_path):
+    import json
+
+    from turboquant.cli import main
+
+    model, state = fake_llama
+    hist = tmp_path / "h.json"
+    state["replies"] = [
+        ValueError("Requested tokens (9000) exceed context window of 4096"),
+        ["Hi", "!"],
+    ]
+    lines = iter(["/save", "/load", "/frobnicate", "/etc/hosts?", "hello", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
+
+    assert main(["chat", "-m", model, "--history", str(hist), "--no-resume"]) == 0
+    err = capsys.readouterr().err
+    assert "(usage: /save PATH)" in err and "(usage: /load PATH)" in err
+    assert "unknown command /frobnicate" in err
+    assert "exceed context window" in err and "--ctx" in err
+    # A path-like message isn't a command; it failed (context error), so
+    # the next turn must not carry it along.
+    assert state["chat_calls"][0][-1] == {"role": "user", "content": "/etc/hosts?"}
+    assert state["chat_calls"][1] == [{"role": "user", "content": "hello"}]
+    assert json.loads(hist.read_text()) == [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "Hi!"},
+    ]
+    assert list(tmp_path.glob(".h.json*")) == []  # atomic write left no temp file
+
+
+def test_chat_ignores_malformed_history(fake_llama, monkeypatch, capsys, tmp_path):
+    from turboquant.cli import main
+
+    model, state = fake_llama
+    hist = tmp_path / "h.json"
+    hist.write_text('{"role": "user"}')  # not a list
+    monkeypatch.setattr("builtins.input", lambda prompt="": "/quit")
+    assert main(["chat", "-m", model, "--history", str(hist)]) == 0
+    assert "ignoring unreadable history" in capsys.readouterr().err
+    assert hist.read_text().strip() == "[]"
+
+
+def test_rm_model_deletes_hf_cache_blobs(tmp_path, monkeypatch, capsys):
+    """Downloads land in huggingface_hub's layout (snapshot symlink ->
+    blob); deleting only the symlink freed nothing."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    repo = tmp_path / "turbocpp" / "models" / "models--o--r"
+    (repo / "blobs").mkdir(parents=True)
+    (repo / "blobs" / "aaa").write_bytes(b"x" * 1000)
+    (repo / "blobs" / "bbb").write_bytes(b"y" * 500)
+    for rev, name, blob in (
+        ("r1", "a.gguf", "aaa"),
+        ("r1", "b.gguf", "bbb"),
+        ("r2", "b2.gguf", "bbb"),
+    ):
+        (repo / "snapshots" / rev).mkdir(parents=True, exist_ok=True)
+        try:
+            (repo / "snapshots" / rev / name).symlink_to(f"../../blobs/{blob}")
+        except OSError:  # Windows without developer mode
+            pytest.skip("can't create symlinks here (huggingface_hub copies files instead)")
+
+    from turboquant.cli import main
+
+    assert main(["rm-model", "a.gguf", "b.gguf"]) == 0
+    assert not (repo / "blobs" / "aaa").exists()  # unreferenced now: deleted
+    assert (repo / "blobs" / "bbb").exists()  # r2/b2.gguf still links to it
+    assert (repo / "snapshots" / "r2" / "b2.gguf").read_bytes() == b"y" * 500
+    assert "freed 0.00 GB" in capsys.readouterr().err
+
+    assert main(["rm-model", "--all"]) == 0
+    assert not (repo / "blobs" / "bbb").exists()
+
+
+def test_config_validate_reports_bad_toml(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "turbocpp").mkdir()
+    (tmp_path / "turbocpp" / "config.toml").write_text("[defaults\nthreads = 4\n")
+    from turboquant.cli import main
+
+    assert main(["config", "validate"]) == 1
+    assert "config.toml" in capsys.readouterr().err
+
+
+def test_download_failure_is_a_friendly_error(monkeypatch, tmp_path, capsys):
+    import types
+
+    def fake_dl(**kw):
+        raise OSError("404 Client Error: Entry Not Found for url: https://huggingface.co/x")
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.hf_hub_download = fake_dl  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    from turboquant.cli import main
+
+    assert main(["download", "o/r", "nope.gguf"]) == 1
+    err = capsys.readouterr().err
+    assert "couldn't download o/r/nope.gguf" in err and "Entry Not Found" in err
+
+
+def test_pick_wheel_warns_on_unknown_cpu_tier(capsys, clean_wheel_env):
+    from turboquant.cli import main
+
+    args = ["pick-wheel", "--platform", "linux-x86_64", "--variant"]
+    assert main([*args, "basic_avx512_fma_f16c_vnni"]) == 0  # not a published tier
+    assert "isn't a CPU tier pick-wheel knows" in capsys.readouterr().err
+    assert main([*args, "basic_avx512_fma_f16c_vnni_vbmi"]) == 0
+    assert "isn't a CPU tier" not in capsys.readouterr().err

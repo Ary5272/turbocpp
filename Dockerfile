@@ -1,12 +1,15 @@
 # syntax=docker/dockerfile:1.7
 #
 # turbocpp Docker image — same workflow accessibility as llama.cpp,
-# but everything is installed from PREBUILT WHEELS hosted at
-# https://huggingface.co/datasets/AIencoder/TurboCpp_Wheels.
+# but llama-cpp-python is installed from a PREBUILT WHEEL hosted at
+# https://huggingface.co/datasets/AIencoder/llama-cpp-wheels.
 #
 # No C++ compile step → image build is ~30 seconds instead of ~10 minutes,
 # and the image works on any x86_64 host with AVX2 + FMA + F16C
 # (effectively every cloud / CI / consumer CPU made after 2013).
+# For another CPU tier or a GPU build, override the wheel:
+#   docker build --target cpu \
+#     --build-arg LLAMA_CPP_WHEEL_URL="$(turbocpp pick-wheel --platform linux-x86_64 --gpu cuda12)" .
 #
 # Targets:
 #   :cpu        full turbocpp toolchain — `turbocpp generate|serve|rotate|bench`,
@@ -59,20 +62,21 @@ RUN apt-get update \
 # ============================================================================
 FROM base AS cpu
 
-# turbocpp comes from PyPI (where it has a real wheel). llama-cpp-python
-# does NOT have prebuilt wheels on PyPI — they're only on the HF dataset
-# mirror (the whole reason the mirror exists). Until AIencoder/TurboCpp_Wheels
-# is populated (run scripts/mirror_wheels.py once), point at the still-live
-# AIencoder/llama-cpp-wheels — the rename hasn't broken anything as long as
-# the old URL keeps working.
-ARG LLAMA_CPP_WHEEL_URL=https://huggingface.co/datasets/AIencoder/llama-cpp-wheels/resolve/main/llama_cpp_python-0.3.16%2Bbasic_avx2_fma_f16c-cp312-cp312-manylinux_2_31_x86_64.whl
-ARG TURBOCPP_PKG="turbocpp"
+# llama-cpp-python has no prebuilt wheels on PyPI (only an sdist that
+# compiles llama.cpp), so take one from the HF wheel mirror. Since 0.3.20
+# the wheels are py3-none, so this URL works for any PY build arg. The
+# default is what `turbocpp pick-wheel --platform linux-x86_64` prints.
+ARG LLAMA_CPP_WHEEL_URL=https://huggingface.co/datasets/AIencoder/llama-cpp-wheels/resolve/main/linux/x86_64/cpu-avx2-fma-f16c/0.3.36/llama_cpp_python-0.3.36%2Bbasic_avx2_fma_f16c-py3-none-manylinux_2_31_x86_64.whl
+# turbocpp itself comes from this checkout, so the image matches the source
+# tree it was built from. Set TURBOCPP_PKG=turbocpp==X.Y.Z to use PyPI.
+ARG TURBOCPP_PKG=/src/turbocpp
 
+COPY pyproject.toml README.md LICENSE /src/turbocpp/
+COPY turboquant /src/turbocpp/turboquant
 RUN pip install --only-binary=:all: \
         "${LLAMA_CPP_WHEEL_URL}" \
-        "${TURBOCPP_PKG}" \
-        "huggingface_hub>=0.24,<2.0" \
-        "gguf>=0.10"
+        "gguf>=0.10" \
+ && pip install "${TURBOCPP_PKG}"
 
 # Sanity check: the unified CLI is reachable AND every subcommand parses
 # (catches help-string crashes early). Also asserts llama-cpp-python and

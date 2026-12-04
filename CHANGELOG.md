@@ -6,6 +6,61 @@ from `git tag` + commit subjects (see `scripts/gen_changelog.sh`).
 
 ## [Unreleased]
 
+### Fixed
+
+- `pick-wheel` / `doctor` / the Dockerfile: wheel URLs now match the
+  `AIencoder/llama-cpp-wheels` layout (every URL used to 404) and default
+  to llama-cpp-python 0.3.36 (`py3-none` wheels). The CPU-tier ladder
+  matches the published builds (AVX-512 VBMI/BF16/AMX, AVX-VNNI), and
+  stdout carries only URLs, so `pip install $(turbocpp pick-wheel)` works.
+- Docker passthrough (`convert`, `quantize`, `perplexity`, `llama-bench`,
+  `llama <tool>`, `speculative`): tools run as the container entrypoint
+  (the image's `tools.sh` silently exited 0 on them), host paths are
+  mounted and rewritten automatically, leading options like
+  `llama-bench -m x.gguf` parse, and `speculative` uses the renamed
+  `--spec-draft-n-max`.
+- `rotate`: tied embeddings are untied before rotating (they used to be
+  silently corrupted), producer biases and Phi-3's fused projections are
+  rotated, Gemma / post-norm / LayerNorm / MoE models are refused instead
+  of written out broken, the logits are checked before saving, and the
+  tokenizer files are copied verbatim (a transformers 5 re-save broke
+  `convert` with the image's transformers 4.x).
+- `turboquant.kvcache.rotate_kv_for_cache_quant()` rotates only V/O, one
+  block per head: K is cached after RoPE, so the old K/Q rotation changed
+  the attention scores, and 128-wide blocks mixed 64-dim heads.
+- `serve` crashed unless `--threads` was given; `embed` crashed on models
+  that return per-token embeddings (now mean-pooled); `generate --logprobs`
+  crashed on numpy floats and streaming counted one token too many.
+- `chat`: a model error (e.g. context overflow) no longer kills the REPL,
+  history is written atomically and validated on resume, bare `/save` /
+  `/load` and unknown `/commands` are reported instead of sent to the model.
+- `rm-model` now frees the blobs behind huggingface_hub's snapshot symlinks.
+- `config validate` reports TOML errors instead of a traceback; `download`
+  failures print a short error.
+- Python 3.10: `tomli` is now a declared dependency (with an older
+  huggingface_hub every config-reading command crashed).
+- `perplexity --kl-divergence-base FILE` mounts the logits file into the
+  container (it was passed through unmapped, so llama-perplexity couldn't
+  write it).
+- `rotate --kv-cache` now warns that a llama.cpp with online K/V rotation
+  (ggml-org/llama.cpp#21038, on by default, e.g. turbocpp's Docker image)
+  cancels it: set `LLAMA_ATTN_ROT_DISABLE=1`, or skip `--kv-cache` and let
+  llama.cpp rotate the cache.
+
+### Added
+
+- `--cache-type-k` / `--cache-type-v` on `generate`, `chat`, `serve` and
+  `embed`, plus the `--n-batch` / `--rope-freq-*` / `--flash-attn` flags
+  the README already listed for all four (only `generate` had them).
+- `rotate --kv-cache` (V/O rotation for a quantized V cache), `--no-verify`,
+  `--tolerance`; `pick-wheel --platform`, `--version`, `--check`;
+  `--dry-run` on the Docker passthrough commands.
+- `rotate --seed N`: randomized Hadamard `H·diag(s)`, with `s` a seeded
+  random ±1 per hidden channel (and per KV head with `--kv-cache`), as in
+  QuaRot / QuIP#. Exact and reproducible for every seed; off by default
+  (`--seed none`), since it made no consistent difference on the models
+  measured (README: "Measure on your model").
+
 ## [v0.32.1] - 2026-05-07
 
 Dockerfile huggingface_hub bound aligned with pyproject

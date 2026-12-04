@@ -16,11 +16,20 @@ Trade-offs vs the submodule:
 
 Tag selection follows ggml-org's own scheme:
   full       — every tool, CPU only
-  full-cuda  — every tool, CUDA backend
+  full-cuda  — every tool, CUDA backend (run with --gpus all, added for you)
   light      — llama-cli only (smaller)
   server     — llama-server only
 
 We default to `full` for parity with the historical submodule build.
+
+How a call is wired up:
+  * The `full` image's ENTRYPOINT is a `tools.sh` dispatcher that only
+    understands its own flags (--run, --quantize, …) and exits 0 on
+    anything else, so we bypass it with `--entrypoint /app/<tool>`.
+  * Arguments that name host files or directories (inputs that exist, or
+    outputs such as `out.gguf` whose directory exists) are bind-mounted
+    under /host/<absolute host path> and rewritten to that path, so
+    `turbocpp quantize ./in.gguf ./out.gguf` just works.
 """
 
 from __future__ import annotations
@@ -30,9 +39,14 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path, PurePath
 
 DEFAULT_IMAGE = os.environ.get("TURBOCPP_LLAMA_IMAGE", "ghcr.io/ggml-org/llama.cpp:full")
+# Where the binaries and convert scripts live inside the image.
+TOOL_DIR = os.environ.get("TURBOCPP_LLAMA_TOOL_DIR", "/app")
+# Host paths are mounted at HOST_ROOT + <absolute host path>.
+HOST_ROOT = "/host"
 
 # All tools available inside the `full` image. Adding to this list also
 # auto-exposes them as `turbocpp <tool>` CLI subcommands.
@@ -45,11 +59,52 @@ LLAMA_TOOLS = (
     "llama-bench",
     "llama-tokenize",
     "llama-embedding",
-    "llama-export-lora",
     "llama-gguf-split",
     "llama-batched-bench",
     "llama-speculative",
+    "llama-completion",  # one-shot completion; llama-cli is chat-first upstream
     "convert_hf_to_gguf.py",
+)
+
+# Flags whose value is free text, never a path - left untouched even if a
+# file of that name happens to exist.
+_TEXT_FLAGS = frozenset(
+    {
+        "-p",
+        "--prompt",
+        "-r",
+        "--reverse-prompt",
+        "--in-prefix",
+        "--in-suffix",
+        "--grammar",
+        "-j",
+        "--json-schema",
+        "-sys",
+        "--system-prompt",
+        "--chat-template",
+        "-a",
+        "--alias",
+        "--api-key",
+        "--host",
+        "--override-kv",
+        "-hf",
+        "-hfr",
+        "--hf-repo",
+        "-hff",
+        "--hf-file",
+        "-hft",
+        "--hf-token",
+        "-mu",
+        "--model-url",
+    }
+)
+# Flags whose value is an output file that may not exist yet. (llama-perplexity
+# writes --kl-divergence-base without --kl-divergence and reads it with it.)
+_OUTPUT_FLAGS = frozenset({"-o", "--outfile", "--output", "--output-file", "--kl-divergence-base"})
+# A bare argument with one of these suffixes whose directory exists is
+# treated as an output path (e.g. llama-quantize's positional output).
+_OUTPUT_SUFFIXES = frozenset(
+    {".gguf", ".dat", ".imatrix", ".bin", ".safetensors", ".json", ".jsonl", ".txt", ".csv"}
 )
 
 
@@ -84,11 +139,173 @@ def pull_image(image: str = DEFAULT_IMAGE, *, quiet: bool = False) -> int:
     return subprocess.call(cmd, stdout=subprocess.DEVNULL if quiet else None)
 
 
+def resolve_image(image: str | None) -> str:
+    """None -> DEFAULT_IMAGE; a bare tag like ':full-cuda' -> that tag of
+    the default image's repository; anything else is used as given."""
+    if not image:
+        return DEFAULT_IMAGE
+    if image.startswith(":"):
+        repo = DEFAULT_IMAGE.split("@", 1)[0]
+        if ":" in repo.rsplit("/", 1)[-1]:
+            repo = repo.rsplit(":", 1)[0]
+        return repo + image
+    return image
+
+
+def gpu_docker_args(image: str) -> list[str]:
+    """Device flags a GPU flavour of the llama.cpp image needs to see the GPU."""
+    tag = image.split("@", 1)[0].rsplit("/", 1)[-1].partition(":")[2].lower()
+    if "cuda" in tag or "musa" in tag:
+        return ["--gpus", "all"]
+    if "rocm" in tag:
+        return ["--device", "/dev/kfd", "--device", "/dev/dri", "--group-add", "video"]
+    if "vulkan" in tag or "intel" in tag:
+        return ["--device", "/dev/dri"]
+    return []
+
+
+def container_path(host_path: str | os.PathLike[str]) -> str:
+    """Where an absolute host path appears inside the container.
+
+    /home/me/models -> /host/home/me/models; C:\\models -> /host/c/models;
+    \\\\server\\share\\m -> /host/unc/server/share/m."""
+    p = host_path if isinstance(host_path, PurePath) else PurePath(host_path)
+    if not p.drive:
+        return HOST_ROOT + p.as_posix()
+    if len(p.drive) == 2 and p.drive[1] == ":":
+        return f"{HOST_ROOT}/{p.drive[0].lower()}/" + p.as_posix()[2:].lstrip("/")
+    return f"{HOST_ROOT}/unc/" + p.as_posix().lstrip("/")
+
+
+def _is_fs_root(p: Path) -> bool:
+    return p == Path(p.anchor)
+
+
+def _host_path(value: str, *, output_hint: bool) -> Path | None:
+    """Absolute host path `value` refers to, or None if it isn't a path we
+    should mount (flags, URLs, quant types, numbers, missing inputs)."""
+    if not value or value.startswith("-") or "://" in value or value.startswith(HOST_ROOT + "/"):
+        return None
+    try:
+        p = Path(value).expanduser()
+        if p.exists():
+            return p.resolve()
+        if output_hint or p.suffix.lower() in _OUTPUT_SUFFIXES:
+            full = p.resolve()
+            if full.parent.is_dir():
+                return full
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None
+
+
+def map_host_paths(
+    args: Sequence[str], *, skip_prefixes: Sequence[str] = ()
+) -> tuple[list[str], list[str]]:
+    """Rewrite host paths in `args` to container paths.
+
+    Returns (new_args, host_dirs_to_mount). Values under one of
+    `skip_prefixes` (container paths the caller already mounted, like
+    /models) are left alone. Raises ValueError for a path whose directory
+    is a filesystem root - we won't bind-mount all of `/` into a container."""
+    skip = tuple(s.rstrip("/") for s in skip_prefixes if s)
+
+    def under_skip(v: str) -> bool:
+        return any(v == s or v.startswith(s + "/") for s in skip)
+
+    out: list[str] = []
+    dirs: set[Path] = set()
+
+    def convert(value: str, output_hint: bool) -> str:
+        if under_skip(value):
+            return value
+        hp = _host_path(value, output_hint=output_hint)
+        if hp is None:
+            return value
+        d = hp if hp.is_dir() else hp.parent
+        if _is_fs_root(d):
+            raise ValueError(
+                f"refusing to mount the filesystem root to reach {value!r}; move it into a "
+                "directory or pass --mount host_dir:/some/dir and use the container path"
+            )
+        dirs.add(d)
+        return container_path(hp)
+
+    prev = ""
+    for a in args:
+        if prev in _TEXT_FLAGS:
+            out.append(a)
+        elif a.startswith("-") and "=" in a:
+            flag, _, value = a.partition("=")
+            out.append(
+                a if flag in _TEXT_FLAGS else f"{flag}={convert(value, flag in _OUTPUT_FLAGS)}"
+            )
+        else:
+            out.append(convert(a, prev in _OUTPUT_FLAGS))
+        prev = a
+
+    # Drop directories already covered by a mounted ancestor.
+    keep = [d for d in sorted(dirs) if not any(o != d and o in d.parents for o in dirs)]
+    return out, [str(d) for d in keep]
+
+
+def build_docker_cmd(
+    tool: str,
+    args: Sequence[str],
+    *,
+    image: str | None = None,
+    mounts: Mapping[str, str] | None = None,
+    ports: Mapping[int, int] | None = None,
+    interactive: bool = False,
+    extra_docker_args: Sequence[str] = (),
+    map_paths: bool = True,
+) -> list[str]:
+    """The full `docker run …` argv for `tool args…` (see the module doc)."""
+    if tool not in LLAMA_TOOLS:
+        raise ValueError(f"unknown llama.cpp tool: {tool!r}")
+    image = resolve_image(image)
+
+    # (host, container) pairs; the same host dir may appear at two paths.
+    vols: list[tuple[str, str]] = [
+        (str(Path(host).expanduser().resolve()), ctr) for host, ctr in (mounts or {}).items()
+    ]
+    targets = [ctr.split(":", 1)[0] for _, ctr in vols]  # minus :ro / :z options
+    models_dir = os.environ.get("MODELS_DIR")
+    if models_dir and "/models" not in targets:
+        vols.append((str(Path(models_dir).expanduser().resolve()), "/models"))
+        targets.append("/models")
+
+    fwd = list(args)
+    if map_paths:
+        fwd, host_dirs = map_host_paths(fwd, skip_prefixes=targets)
+        vols += [(d, container_path(d)) for d in host_dirs if (d, container_path(d)) not in vols]
+    # Port forwarding only reaches a server that listens on all interfaces.
+    if tool == "llama-server" and ports and not any(a.split("=", 1)[0] == "--host" for a in fwd):
+        fwd += ["--host", "0.0.0.0"]
+
+    cmd: list[str] = ["docker", "run", "--rm"]
+    if interactive:
+        cmd.append("-i")
+        if sys.stdout.isatty():
+            cmd.append("-t")
+    for host, ctr in vols:
+        cmd += ["-v", f"{host}:{ctr}"]
+    for host_p, ctr_p in (ports or {}).items():
+        cmd += ["-p", f"{host_p}:{ctr_p}"]
+    cmd += gpu_docker_args(image)
+    cmd += list(extra_docker_args)
+    if tool.endswith(".py"):
+        cmd += ["--entrypoint", "python3", image, f"{TOOL_DIR}/{tool}"]
+    else:
+        cmd += ["--entrypoint", f"{TOOL_DIR}/{tool}", image]
+    return cmd + fwd
+
+
 def run_tool(
     tool: str,
     args: Sequence[str],
     *,
-    image: str = DEFAULT_IMAGE,
+    image: str | None = None,
     mounts: Mapping[str, str] | None = None,
     ports: Mapping[int, int] | None = None,
     interactive: bool = False,
@@ -97,47 +314,40 @@ def run_tool(
 ) -> int:
     """Invoke `tool` from the llama.cpp image, forwarding `args`.
 
-    `mounts` is host_path → container_path (always read-write). The
-    user's home-models directory is auto-bound to /models if not already
-    in `mounts`.
-
-    Returns the tool's exit code.
-    """
-    if tool not in LLAMA_TOOLS:
-        raise ValueError(f"unknown llama.cpp tool: {tool!r}")
+    `mounts` is host_path → container_path (always read-write); $MODELS_DIR
+    is bound to /models if set, and host paths in `args` are mounted and
+    rewritten automatically. Returns the tool's exit code."""
+    cmd = build_docker_cmd(
+        tool,
+        args,
+        image=image,
+        mounts=mounts,
+        ports=ports,
+        interactive=interactive,
+        extra_docker_args=extra_docker_args,
+    )
     if not docker_available():
         raise RuntimeError("docker not found on PATH")
+    image = resolve_image(image)
     if auto_pull and not image_present(image):
         print(f"[turbocpp] pulling {image} (first-run, ~2 GB)...", file=sys.stderr)
         if pull_image(image) != 0:
             return 1
 
-    # Make a mutable copy so we can add the default $MODELS_DIR mount.
-    mounts_mut: MutableMapping[str, str] = dict(mounts) if mounts else {}
-    if "/models" not in mounts_mut.values() and "MODELS_DIR" in os.environ:
-        mounts_mut[os.environ["MODELS_DIR"]] = "/models"
-    mounts = mounts_mut
-
-    cmd: list[str] = ["docker", "run", "--rm"]
-    if interactive:
-        cmd += ["-it"]
-    for host, ctr in mounts.items():
-        cmd += ["-v", f"{host}:{ctr}"]
-    for host_p, ctr_p in (ports or {}).items():
-        cmd += ["-p", f"{host_p}:{ctr_p}"]
-    cmd += list(extra_docker_args)
-    cmd += [image, tool, *args]
-
-    return subprocess.call(cmd)
+    proc = subprocess.Popen(cmd)
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        # docker got the same Ctrl-C and forwards it to the container; let it
+        # shut down (and --rm clean up) instead of orphaning it.
+        try:
+            return proc.wait(timeout=15)
+        except (KeyboardInterrupt, subprocess.TimeoutExpired):
+            proc.terminate()
+            return 130
 
 
 # Quoting helper for users who want to copy/paste the docker invocation.
 def render_docker_cmd(tool: str, args: Sequence[str], **kwargs) -> str:
     """Return the equivalent `docker run …` string without executing it."""
-    img = kwargs.get("image", DEFAULT_IMAGE)
-    mounts = kwargs.get("mounts") or {}
-    parts = ["docker", "run", "--rm"]
-    for host, ctr in mounts.items():
-        parts += ["-v", f"{host}:{ctr}"]
-    parts += [img, tool, *args]
-    return " ".join(shlex.quote(p) for p in parts)
+    return " ".join(shlex.quote(p) for p in build_docker_cmd(tool, args, **kwargs))

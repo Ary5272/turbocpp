@@ -69,15 +69,19 @@ def collect_runtime_topology() -> dict[str, Any]:
     (one-line-per-check). Keep keys stable — downstream scripts may
     parse this output."""
     from . import __version__
-    from .cpu_features import best_wheel_url, detect_variant
+    from .cpu_features import NoWheelError, best_wheel_url, detect_variant
     from .llama_docker import DEFAULT_IMAGE, docker_available, image_present
 
+    try:
+        wheel: str | None = best_wheel_url()
+    except NoWheelError:
+        wheel = None  # e.g. Intel macOS: no prebuilt wheel, build from source
     return {
         "turbocpp": __version__,
         "python": platform.python_version(),
         "platform": f"{platform.system()} {platform.release()} {platform.machine()}",
         "cpu_variant": detect_variant(),
-        "best_wheel_url": best_wheel_url(),
+        "best_wheel_url": wheel,
         "docker_present": docker_available(),
         "llama_image": DEFAULT_IMAGE,
         "llama_image_pulled": (image_present(DEFAULT_IMAGE) if docker_available() else False),
