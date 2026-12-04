@@ -39,6 +39,13 @@ from `git tag` + commit subjects (see `scripts/gen_changelog.sh`).
   failures print a short error.
 - Python 3.10: `tomli` is now a declared dependency (with an older
   huggingface_hub every config-reading command crashed).
+- `perplexity --kl-divergence-base FILE` mounts the logits file into the
+  container (it was passed through unmapped, so llama-perplexity couldn't
+  write it).
+- `rotate --kv-cache` now warns that a llama.cpp with online K/V rotation
+  (ggml-org/llama.cpp#21038, on by default, e.g. turbocpp's Docker image)
+  cancels it: set `LLAMA_ATTN_ROT_DISABLE=1`, or skip `--kv-cache` and let
+  llama.cpp rotate the cache.
 
 ### Added
 
@@ -48,6 +55,11 @@ from `git tag` + commit subjects (see `scripts/gen_changelog.sh`).
 - `rotate --kv-cache` (V/O rotation for a quantized V cache), `--no-verify`,
   `--tolerance`; `pick-wheel --platform`, `--version`, `--check`;
   `--dry-run` on the Docker passthrough commands.
+- `rotate --seed N`: randomized Hadamard `H·diag(s)`, with `s` a seeded
+  random ±1 per hidden channel (and per KV head with `--kv-cache`), as in
+  QuaRot / QuIP#. Exact and reproducible for every seed; off by default
+  (`--seed none`), since it made no consistent difference on the models
+  measured (README: "Measure on your model").
 
 ## [v0.32.1] - 2026-05-07
 

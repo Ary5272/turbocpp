@@ -9,6 +9,7 @@ from turboquant.hadamard import (
     block_hadamard_inplace,
     hadamard_matrix,
     is_orthogonal,
+    random_signs,
 )
 
 
@@ -67,6 +68,57 @@ def test_block_hadamard_reduces_max_abs():
     assert post_max.mean() < pre_max.mean(), (
         f"rotation didn't help: pre={pre_max.mean()}, post={post_max.mean()}"
     )
+
+
+def test_random_signs_are_seeded_and_stable():
+    s = random_signs(4096, seed=0)
+    assert set(s.unique().tolist()) == {-1.0, 1.0}
+    assert abs(s.mean().item()) < 0.1
+    assert torch.equal(s, random_signs(4096, seed=0))
+    assert not torch.equal(s, random_signs(4096, seed=1))
+    assert not torch.equal(s, random_signs(4096, seed=0, stream=(1, 0)))
+    assert not torch.equal(random_signs(64, 0, (1, 0)), random_signs(64, 0, (1, 1)))
+    # A seed must name the same signs on every machine and numpy version,
+    # or `rotate --seed N` stops being reproducible: pin a prefix.
+    golden = [-1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, 1, -1, 1, -1, 1]
+    assert s[:16].tolist() == golden
+    with pytest.raises(ValueError, match="seed"):
+        random_signs(8, seed=-1)
+
+
+def test_randomized_block_hadamard_is_orthogonal():
+    """H·D (D = diag(signs)) is still orthogonal, so paired rotations of a
+    weight row and an activation leave their dot product unchanged."""
+    n, block = 256, 64
+    signs = random_signs(n, seed=3, dtype=torch.float64)
+    Q = torch.eye(n, dtype=torch.float64)
+    block_hadamard_inplace(Q, axis=-1, block=block, signs=signs)  # rows: e_i·D·H
+    assert torch.allclose(Q @ Q.t(), torch.eye(n, dtype=torch.float64), atol=1e-12)
+    Hb = torch.block_diag(*[hadamard_matrix(block, dtype=torch.float64)] * (n // block))
+    assert torch.allclose(Q, signs[:, None] * Hb, atol=1e-15)  # e_i·D·H = s_i·(row i of H)
+    torch.manual_seed(5)
+    x, w = torch.randn(1, n, dtype=torch.float64), torch.randn(1, n, dtype=torch.float64)
+    pre = (x @ w.t()).item()
+    block_hadamard_inplace(x, axis=-1, block=block, signs=signs)
+    block_hadamard_inplace(w, axis=-1, block=block, signs=signs)
+    assert math.isclose(pre, (x @ w.t()).item(), rel_tol=1e-12)
+    with pytest.raises(ValueError, match="signs has shape"):
+        block_hadamard_inplace(x, axis=-1, block=block, signs=signs[:-1])
+
+
+def test_random_signs_spread_structured_blocks():
+    """Why the signs: the plain Sylvester H maps a constant block onto a
+    single coefficient (its first row is all ones), creating the very
+    outlier rotation is meant to remove. With random signs first, every
+    coefficient gets a share."""
+    n = 128
+    plain = torch.ones(1, n, dtype=torch.float64)
+    block_hadamard_inplace(plain, axis=-1, block=n)
+    assert plain.abs().max().item() == pytest.approx(math.sqrt(n))
+    rand = torch.ones(1, n, dtype=torch.float64)
+    block_hadamard_inplace(rand, axis=-1, block=n, signs=random_signs(n, 0, dtype=torch.float64))
+    assert rand.abs().max().item() < math.sqrt(n) / 2
+    assert rand.norm().item() == pytest.approx(math.sqrt(n))
 
 
 def _build_tiny_model_unit_norms():
@@ -186,38 +238,57 @@ def test_bench_rotation_helps_quantization():
     )
 
 
-def _toy_attention(h, Wv, Wo, probs, n_heads, n_kv, head_dim):
+def _toy_attention(h, v_proj, Wo, probs, n_heads, n_kv, head_dim):
     """softmax(QKᵀ)·V·W_oᵀ with given attention probabilities, GQA-aware."""
-    v = (h @ Wv.t()).view(h.shape[0], n_kv, head_dim)
+    with torch.no_grad():
+        v = v_proj(h).view(h.shape[0], n_kv, head_dim)
     group = n_heads // n_kv
     heads = [probs[i] @ v[:, i // group, :] for i in range(n_heads)]
     return torch.cat(heads, dim=-1) @ Wo.t()
 
 
+@pytest.mark.parametrize("seed", [None, 0, 5])
 @pytest.mark.parametrize("n_kv", [4, 2, 1])  # MHA, GQA, MQA
-def test_kv_rotation_preserves_attention_output(n_kv):
+def test_kv_rotation_preserves_attention_output(n_kv, seed):
     """Rotating V's head space and W_o's input axis by the same per-head H
-    leaves attention's output unchanged for any attention pattern."""
+    (or H·D_h, with seeded signs per KV head) leaves attention's output
+    unchanged for any attention pattern."""
     from turboquant.kvcache import rotate_kv_for_cache_quant
 
     m = _build_tiny_model_unit_norms()
     attn = m.model.layers[0].self_attn
     n_heads, head_dim = 4, 64
     attn.head_dim = head_dim
-    attn.v_proj = torch.nn.Linear(256, n_kv * head_dim, bias=False).double()
+    attn.v_proj = torch.nn.Linear(256, n_kv * head_dim, bias=True).double()
     torch.manual_seed(23)
     T = 8
     h = torch.randn(T, 256, dtype=torch.float64)
     probs = torch.softmax(torch.randn(n_heads, T, T, dtype=torch.float64), dim=-1)
     Wq0, Wk0 = attn.q_proj.weight.clone(), attn.k_proj.weight.clone()
-    pre = _toy_attention(h, attn.v_proj.weight, attn.o_proj.weight, probs, n_heads, n_kv, head_dim)
+    pre = _toy_attention(h, attn.v_proj, attn.o_proj.weight, probs, n_heads, n_kv, head_dim)
 
-    assert rotate_kv_for_cache_quant(m) == head_dim
+    assert rotate_kv_for_cache_quant(m, seed=seed) == head_dim
 
-    post = _toy_attention(h, attn.v_proj.weight, attn.o_proj.weight, probs, n_heads, n_kv, head_dim)
+    post = _toy_attention(h, attn.v_proj, attn.o_proj.weight, probs, n_heads, n_kv, head_dim)
     assert torch.allclose(pre, post, atol=1e-10), f"max diff {(pre - post).abs().max()}"
     # K is cached after RoPE, which doesn't commute with H: Q/K stay as-is.
     assert torch.equal(attn.q_proj.weight, Wq0) and torch.equal(attn.k_proj.weight, Wk0)
+
+
+def test_kv_rotation_signs_follow_gqa_head_mapping():
+    """Query head q reads KV head q // (n_heads / n_kv), so W_o's columns
+    for q must carry that KV head's signs - and different KV heads get
+    different signs (else a wrong mapping would go unnoticed above)."""
+    from turboquant.kvcache import _vo_signs
+
+    n_heads, n_kv, head_dim = 8, 2, 16
+    v, o = _vo_signs(3, n_kv * head_dim, n_heads * head_dim, head_dim, seed=9)
+    v, o = v.view(n_kv, head_dim), o.view(n_heads, head_dim)
+    assert not torch.equal(v[0], v[1])
+    for q in range(n_heads):
+        assert torch.equal(o[q], v[q // (n_heads // n_kv)])
+    # Fresh signs per layer.
+    assert not torch.equal(v, _vo_signs(4, n_kv * head_dim, n_heads * head_dim, head_dim, 9)[0])
 
 
 def test_kv_rotation_rejects_block_straddling_heads():
@@ -288,8 +359,9 @@ ARCHS = [
 ]
 
 
+@pytest.mark.parametrize("seed", [None, 0, 1234], ids=["plain", "seed0", "seed1234"])
 @pytest.mark.parametrize("label,cfg_name,model_name,overrides", ARCHS, ids=[a[0] for a in ARCHS])
-def test_rotation_preserves_logits(label, cfg_name, model_name, overrides):
+def test_rotation_preserves_logits(label, cfg_name, model_name, overrides, seed):
     from turboquant.kvcache import rotate_kv_for_cache_quant
     from turboquant.turboquant import rotate_llama_model
 
@@ -298,17 +370,51 @@ def test_rotation_preserves_logits(label, cfg_name, model_name, overrides):
     ref = _logits(m, ids)
     emb0 = m.get_input_embeddings().weight.clone()
 
-    rotate_llama_model(m, block_size=64)
+    rotate_llama_model(m, block_size=64, seed=seed)
     assert _rel_err(_logits(m, ids), ref) < _TOL
     assert not torch.allclose(m.get_input_embeddings().weight, emb0), "embeddings not rotated"
     assert m.lm_head.weight is not m.get_input_embeddings().weight
     assert m.config.tie_word_embeddings is False
 
-    rotate_kv_for_cache_quant(m)
+    # The V/O rotation on top, with its own (per layer, per KV head) signs;
+    # all ARCHS use grouped-query attention (4 query heads, 2 KV heads).
+    rotate_kv_for_cache_quant(m, seed=seed)
     assert _rel_err(_logits(m, ids), ref) < _TOL
 
 
-def test_rotated_tied_model_survives_save_and_reload(tmp_path):
+@pytest.mark.parametrize(
+    "label,cfg_name,model_name,overrides",
+    [a for a in ARCHS if a[0] in ("llama-biases", "qwen2-tied", "phi3-fused")],
+    ids=["llama-biases", "qwen2-tied", "phi3-fused"],
+)
+def test_seeded_rotation_is_deterministic_and_not_plain(label, cfg_name, model_name, overrides):
+    """Same seed → the same weights. And every tensor the rotation touches
+    (embeddings, lm_head, producer biases, fused projections, V bias…)
+    differs from the plain transform's and from another seed's, so the
+    signs really reach all of them."""
+    from turboquant.kvcache import rotate_kv_for_cache_quant
+    from turboquant.turboquant import fuse_norms_into_next, rotate_llama_model
+
+    def rotated(seed):
+        m = _tiny_hf(cfg_name, model_name, **overrides)
+        if seed == "fold-only":
+            fuse_norms_into_next(m)
+        else:
+            rotate_llama_model(m, block_size=64, seed=seed)
+            rotate_kv_for_cache_quant(m, seed=seed)
+        return m.state_dict()
+
+    a, b, plain, other, folded = (rotated(s) for s in (3, 3, None, 4, "fold-only"))
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    touched = [k for k in a if not torch.equal(a[k], folded[k])]
+    assert any("lm_head" in k for k in touched) and any("embed" in k for k in touched)
+    for k in touched:
+        assert not torch.equal(a[k], plain[k]), f"{k}: seeded == plain"
+        assert not torch.equal(a[k], other[k]), f"{k}: seed 3 == seed 4"
+
+
+@pytest.mark.parametrize("seed", [None, 0])
+def test_rotated_tied_model_survives_save_and_reload(tmp_path, seed):
     """Untying must stick through save_pretrained/from_pretrained, or the
     reloaded model silently re-ties lm_head to the rotated embedding."""
     transformers = pytest.importorskip("transformers")
@@ -317,7 +423,7 @@ def test_rotated_tied_model_survives_save_and_reload(tmp_path):
     m = _tiny_hf("LlamaConfig", "LlamaForCausalLM", tie_word_embeddings=True)
     ids = torch.randint(0, _TINY["vocab_size"], (1, 10), generator=torch.Generator().manual_seed(2))
     ref = _logits(m, ids)
-    rotate_llama_model(m, block_size=64)
+    rotate_llama_model(m, block_size=64, seed=seed)
     m.save_pretrained(tmp_path)
     m2 = transformers.AutoModelForCausalLM.from_pretrained(tmp_path).eval().double()
     assert m2.lm_head.weight is not m2.get_input_embeddings().weight
@@ -371,7 +477,12 @@ def _save_tiny_checkpoint(path, cfg_name="LlamaConfig", model_name="LlamaForCaus
     return m
 
 
-def test_cli_rotate_end_to_end(tmp_path, capsys):
+@pytest.mark.parametrize(
+    "seed_args,mode",
+    [([], None), (["--seed", "none"], "plain Hadamard"), (["--seed", "7"], "random signs, seed 7")],
+    ids=["default", "plain", "seed7"],
+)
+def test_cli_rotate_end_to_end(tmp_path, capsys, seed_args, mode):
     transformers = pytest.importorskip("transformers")
     from turboquant.cli import main
 
@@ -380,8 +491,11 @@ def test_cli_rotate_end_to_end(tmp_path, capsys):
     ids = torch.randint(0, _TINY["vocab_size"], (1, 10), generator=torch.Generator().manual_seed(3))
     ref = _logits(m, ids)
 
-    assert main(["rotate", str(src), str(out), "--block", "64", "--kv-cache"]) == 0
-    assert "self-check passed" in capsys.readouterr().out
+    assert main(["rotate", str(src), str(out), "--block", "64", "--kv-cache", *seed_args]) == 0
+    printed = capsys.readouterr().out
+    assert "self-check passed" in printed
+    if mode:
+        assert mode in printed
     rotated = transformers.AutoModelForCausalLM.from_pretrained(out).eval()
     assert rotated.config.tie_word_embeddings is False
     assert _rel_err(_logits(rotated, ids), ref) < 1e-4
@@ -390,6 +504,42 @@ def test_cli_rotate_end_to_end(tmp_path, capsys):
     # read (transformers 5's list-valued extra_special_tokens breaks 4.x).
     for name in ("tokenizer.json", "tokenizer_config.json"):
         assert (out / name).read_bytes() == (src / name).read_bytes()
+
+
+def test_cli_rotate_seed_is_reproducible(tmp_path):
+    """`rotate --seed N` twice → byte-identical weights; another seed →
+    different weights (both exact, or the self-check would refuse)."""
+    pytest.importorskip("transformers")
+    from turboquant.cli import main
+
+    src = tmp_path / "src"
+    _save_tiny_checkpoint(src, "Qwen2Config", "Qwen2ForCausalLM", tie_word_embeddings=True)
+
+    def weights(name, seed):
+        out = tmp_path / name
+        assert (
+            main(["rotate", str(src), str(out), "--block", "64", "--kv-cache", "--seed", seed]) == 0
+        )
+        return (out / "model.safetensors").read_bytes()
+
+    a = weights("a", "11")
+    assert weights("b", "11") == a
+    assert weights("c", "12") != a
+
+
+def test_cli_rotate_seed_argument():
+    import argparse
+
+    from turboquant.cli import _rotation_seed, main
+
+    assert _rotation_seed("none") is None and _rotation_seed("None") is None
+    assert _rotation_seed("0") == 0 and _rotation_seed("42") == 42
+    for bad in ("-1", "1.5", "abc", ""):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _rotation_seed(bad)
+    with pytest.raises(SystemExit) as e:
+        main(["rotate", "in", "out", "--seed", "-3"])
+    assert e.value.code == 2
 
 
 def test_cli_rotate_refuses_unsupported_and_failed_selfcheck(tmp_path):

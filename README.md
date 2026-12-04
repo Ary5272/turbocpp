@@ -164,7 +164,7 @@ $ turbocpp info --field llama_cpp.version
 
 | subcommand | purpose | notes |
 |---|---|---|
-| `rotate` | Apply Walsh-Hadamard rotation to a HF model directory | needs `[rotate]` extra; verifies the logits before saving; `--kv-cache` also rotates V for a quantized V cache |
+| `rotate` | Apply Walsh-Hadamard rotation to a HF model directory | needs `[rotate]` extra; verifies the logits before saving; `--seed N` randomizes the signs; `--kv-cache` also rotates V for a quantized V cache (not with a llama.cpp that rotates the cache itself) |
 | `bench` | Synthetic rotation/quant MSE microbench (no model needed) | `--format json` for machine-readable |
 | `generate` | One-shot inference | streams tokens; `--format jsonl` for one JSON-per-token |
 | `chat` | Multi-turn REPL with persistent per-model history | `/help` for slash commands, `--history PATH` to override file |
@@ -498,21 +498,62 @@ back on LLaMA-2-7B.
 | TurboQuant Q2_K (aggressive)     | 2.6   | usable for some tasks | **~1.5× faster** |
 
 > **Measure on your model.** The quality column hasn't been reproduced
-> here. On two small models (wikitext-2, ctx 512, llama.cpp
-> `llama-perplexity`), rotation was exact but didn't help after
-> quantization:
+> here. On the small models below, rotation was exact but made llama.cpp's
+> quantization *worse* than not rotating at all, and a randomized Hadamard
+> (`rotate --seed N`: a seeded random ±1 per hidden channel before each
+> block, as in QuaRot / QuIP#) didn't change that. Each cell is perplexity
+> · KL divergence from the f16 model, lower is better:
 >
-> | model | f16 base → rotated | Q4_0 base → rotated | Q4_K_M base → rotated |
-> |---|---|---|---|
-> | SmolLM2-135M (40 chunks; `rotate --block 64 --kv-cache`) | 16.643 → 16.642 | 20.77 → 26.09 | 17.46 → 17.85 |
-> | Qwen2.5-0.5B (20 chunks; `rotate --block 128`) | 14.692 → 14.692 | 16.43 → 16.81 | — |
+> | model | quant | base | fold γ only | plain H (default) | random H (`--seed N`), mean ± sd of KLD | seeds below plain H |
+> |---|---|---|---|---|---|---|
+> | SmolLM2-135M (hidden 576, `--block 64`, 100×512 tokens) | Q4_0 | 20.86 · 0.2213 | 25.09 · 0.4118 | 25.74 · 0.4191 | 25.39 · 0.4124 ± 0.0124 | 4/5 |
+> |  | Q4_K_M | 17.42 · 0.0498 | 17.79 · 0.0652 | 17.85 · 0.0627 | 17.81 · 0.0657 ± 0.0028 | 1/5 |
+> | Qwen2.5-0.5B (hidden 896, `--block 128`, 100×512 tokens) | Q4_0 | 15.82 · 0.1312 | 17.29 · 0.2276 | 16.08 · 0.1652 | 16.34 · 0.1704 ± 0.0024 | 0/5 |
+> |  | Q4_K_M | 14.36 · 0.0322 | 14.62 · 0.0478 | 14.43 · 0.0382 | 14.45 · 0.0358 ± 0.0007 | 5/5 |
+> | TinyLlama-1.1B (hidden 2048, `--block 128`, 50×512 tokens) | Q4_0 | 8.16 · 0.0429 | 8.20 · 0.0456 | 8.51 · 0.0800 | 8.46 · 0.0836 ± 0.0017 | 0/3 |
+> |  | Q4_K_M | 8.12 · 0.0336 | 8.31 · 0.0532 | 8.14 · 0.0377 | 8.18 · 0.0422 ± 0.0007 | 0/3 |
+> |  | Q3_K_M | 8.54 · 0.0836 | 8.90 · 0.1191 | 8.67 · 0.0994 | 8.74 · 0.1072 ± 0.0034 | 0/3 |
+> | Qwen2.5-1.5B (hidden 1536, `--block 128`, 50×512 tokens) | Q4_0 | 9.69 · 0.0978 | 9.85 · 0.1298 | 9.94 · 0.1314 | 10.00 · 0.1380 ± 0.0074 | 0/3 |
+> |  | Q4_K_M | 9.31 · 0.0557 | 9.44 · 0.0868 | 9.41 · 0.0672 | 9.39 · 0.0672 ± 0.0012 | 2/3 |
+> |  | Q3_K_M | 10.60 · 0.1831 | 11.16 · 0.2738 | 11.01 · 0.2528 | 11.05 · 0.2569 ± 0.0031 | 0/3 |
 >
-> (Rotated models quantized with `--token-embedding-type q8_0`, matching
-> the type llama.cpp gives a tied embedding.) On SmolLM2 the loss comes
-> from folding the RMSNorm `γ` into the weights, which rotation requires:
-> folding alone gives the same Q4_0 perplexity (25.45), and SmolLM2's `γ`
-> is very uneven (layer 0 spans 0.000–0.309). Compare `turbocpp perplexity`
-> on both versions before you ship one.
+> (wikitext-2 test, ctx 512, `llama-perplexity --kl-divergence` against the
+> unrotated f16 model. Rotated f16 models, checked with plain H and seed 0 on
+> each model, match it to a KL divergence of at most 3·10⁻⁶. Random H: seeds
+> 0–4, or 0–2 for TinyLlama and Qwen2.5-1.5B, perplexity averaged too.
+> Rotated models are quantized with `--token-embedding-type` set to the type
+> llama.cpp gives the original's embedding.)
+>
+> - **Random signs aren't the fix.** Against the plain Hadamard they moved
+>   the KL divergence by −8% to +14% per seed, and only 12 of the 38 seeded
+>   runs came out ahead: every seed was worse on TinyLlama at all three quant
+>   types and on both Qwen2.5 models at Q4_0, every seed better on
+>   Qwen2.5-0.5B at Q4_K_M. None got back to the unrotated model. `rotate`
+>   keeps the plain Hadamard as the default; `--seed N` is exact too, and a
+>   given seed always produces the same model.
+> - **Why rotation loses here: it undoes how these models silence a few
+>   outlier channels.** The rotation is only exact once each RMSNorm's `γ`
+>   is folded into the next linear (`W ← W·diag(γ)`). In the original model
+>   `γ_j` scales channel j's quantization error before it meets the
+>   activation; folded, every input channel of a weight block gets the same
+>   error. That's costly when `γ` is very uneven (SmolLM2's layer-0 `γ` spans
+>   0.000–0.309), and for K-quants, which can't represent the near-zero
+>   columns a tiny `γ` leaves (Q4_0 rounds them to exactly 0). The rotation
+>   then spreads each "massive activation" channel across its block, where
+>   ordinary nonzero weights read it: TinyLlama's channels 624 and 1661 peak
+>   at about 790× and 570× the residual RMS, its attention norms give channel
+>   624 a `γ` of ≈0, and its Q4_0 KL divergence goes from 0.046 (fold only) to
+>   0.080. For K-quants the rotation wins back part of what folding cost, but
+>   on none of these models all of it. A full-width (2048) Hadamard on
+>   TinyLlama, plain or seeded, landed in the same range (Q4_0: 0.076–0.086).
+>
+> Compare both versions on your model before you ship one:
+>
+> ```bash
+> turbocpp perplexity -m model-f16.gguf -f wiki.test.raw -c 512 --kl-divergence-base base.kld
+> turbocpp perplexity -m model-Q4_K_M.gguf    -c 512 --kl-divergence-base base.kld --kl-divergence
+> turbocpp perplexity -m model-tq-Q4_K_M.gguf -c 512 --kl-divergence-base base.kld --kl-divergence
+> ```
 
 The speedup comes from memory bandwidth: decoding is bandwidth-bound on
 nearly all consumer CPUs (and on Sapphire Rapids when AMX tiles aren't
@@ -522,21 +563,43 @@ the AVX2 default on Sapphire Rapids / Zen4) and speculative decoding
 (1.5–3× on top) and you can stack **2–4× over a stock
 `pip install llama-cpp-python` flow**.
 
-### KV cache: also YES (long context)
+### KV cache: quantize it, let llama.cpp rotate it
 
-`turbocpp rotate --kv-cache` (`turboquant.kvcache.rotate_kv_for_cache_quant()`)
-also Hadamard-rotates each attention head's value space — `W_v`'s
-output rows and `W_o`'s input columns — so V lives in a Gaussianized
-frame **inside** the KV cache while the model's output is unchanged.
-Run the result with a quantized V cache: `--flash-attn --cache-type-v q8_0`
-in `turbocpp generate / chat / serve`, or `-fa on --cache-type-v q8_0`
-for llama.cpp's own tools. That halves V-cache bandwidth, which matters
+Current llama.cpp rotates a quantized KV cache on its own: since
+[ggml-org/llama.cpp#21038](https://github.com/ggml-org/llama.cpp/pull/21038)
+(April 2026; the Docker image turbocpp runs has it) it Hadamard-rotates
+Q, K and V at runtime — K after RoPE, as QuaRot does — and rotates the
+attention output back, on by default when the cache is quantized. So
+quantize the cache and you get the rotation for free: `-fa on -ctk q8_0
+-ctv q8_0` in llama.cpp's own tools, or `--flash-attn --cache-type-k q8_0
+--cache-type-v q8_0` in `turbocpp generate / chat / serve` (which use the
+llama.cpp inside your llama-cpp-python wheel, so whether that one rotates
+depends on its version). A q8_0 cache halves KV bandwidth, which matters
 at 8K+ context where KV reads dominate.
 
-K isn't rotated: llama.cpp caches K *after* RoPE, and RoPE doesn't
-commute with a Hadamard transform, so an offline rotation of `W_k`
-would change the attention scores. (QuaRot-style K rotation needs an
-online transform after RoPE, which stock llama.cpp doesn't have.)
+`turbocpp rotate --kv-cache` (`turboquant.kvcache.rotate_kv_for_cache_quant()`)
+is the offline version of the V half: it Hadamard-rotates each attention
+head's value space — `W_v`'s output rows and `W_o`'s input columns — so V
+is cached in a rotated frame while the model's output is unchanged. It
+helps exactly as much as llama.cpp's online V rotation, so it's only
+worth it with a llama.cpp that doesn't have one. With both, the runtime
+Hadamard lands on top of the offline one and they cancel. KL divergence
+from an f16 cache, with f16 weights and a q4_0 V cache (`-fa on -ctv q4_0`):
+
+| model, V/O rotation | llama.cpp default (rotates the cache) | `LLAMA_ATTN_ROT_DISABLE=1` |
+|---|---|---|
+| SmolLM2-135M, no `--kv-cache` (50 chunks) | 0.00353 | 0.00540 |
+| SmolLM2-135M, `--kv-cache` | 0.00542 | 0.00353 |
+| SmolLM2-135M, `--kv-cache --seed 0 / 1 / 2` | — | 0.00353 / 0.00344 / 0.00356 |
+| Qwen2.5-0.5B, no `--kv-cache` (50 chunks) | 0.00488 | 0.00739 |
+| Qwen2.5-0.5B, `--kv-cache` | 0.00740 | 0.00471 |
+| Qwen2.5-0.5B, `--kv-cache --seed 0 / 1` | — | 0.00469 / 0.00451 |
+
+K can't be rotated offline: llama.cpp caches K *after* RoPE, and RoPE
+doesn't commute with a Hadamard transform, so rotating `W_k` would change
+the attention scores. That makes the online rotation matter most for K:
+on SmolLM2 a q4_0 K cache gives a KL divergence of 0.027 with it and
+0.097 without (20 chunks).
 
 ### Reproduce the numbers
 
@@ -576,6 +639,20 @@ checks the logits before it saves anything). But quantization noise is computed 
 the ROTATED weights, whose per-block distribution is near-Gaussian
 thanks to the central-limit theorem — and Gaussian distributions
 quantize well, while heavy-tailed real LLM weights don't.
+
+`rotate --seed N` uses a randomized Hadamard `Q = H · D` instead, with
+`D = diag(s)` and `s` a seeded random ±1 per hidden channel (as in QuaRot
+/ QuIP#):
+
+```
+W' = H · D · W       b' = H · D · b                 ← producers
+W' = W · D · Hᵀ                                     ← consumers
+```
+
+`Q` is still orthogonal, so with the same `s` everywhere the model stays
+exact. With `--kv-cache`, each KV head gets its own sign vector, and
+`W_o`'s block for query head `q` uses the one of the KV head it reads,
+`q // (n_heads / n_kv)`.
 
 RMSNorm is rotation-equivariant only if its `γ` vector is uniform.
 Pass 1 absorbs each `γ` into the FOLLOWING linear (`W ← W · diag(γ)`)
@@ -660,8 +737,9 @@ RoPE knobs, and HF-ref resolution stay wired up in exactly one place.
 
 - **QuaRot** — Ashkboos et al., 2024. Same core idea (Hadamard rotation
   before quantization). TurboQuant is the tiniest possible implementation
-  of the residual-stream rotation; QuaRot also does
-  activation-quantization aware modifications.
+  of the residual-stream rotation; QuaRot uses a randomized Hadamard
+  (`rotate --seed N` here) and also does activation-quantization aware
+  modifications, including the online K rotation llama.cpp now ships.
 - **SpinQuant** — Liu et al., 2024. Learns the rotation matrix instead
   of using a fixed Hadamard. Complementary; trainable counterpart.
 - **GPTQ** — Frantar et al., 2022. Calibration-based per-layer

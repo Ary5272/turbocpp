@@ -98,8 +98,9 @@ _TEXT_FLAGS = frozenset(
         "--model-url",
     }
 )
-# Flags whose value is an output file that may not exist yet.
-_OUTPUT_FLAGS = frozenset({"-o", "--outfile", "--output", "--output-file"})
+# Flags whose value is an output file that may not exist yet. (llama-perplexity
+# writes --kl-divergence-base without --kl-divergence and reads it with it.)
+_OUTPUT_FLAGS = frozenset({"-o", "--outfile", "--output", "--output-file", "--kl-divergence-base"})
 # A bare argument with one of these suffixes whose directory exists is
 # treated as an output path (e.g. llama-quantize's positional output).
 _OUTPUT_SUFFIXES = frozenset(

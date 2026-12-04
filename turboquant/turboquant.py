@@ -45,7 +45,7 @@ from collections.abc import Iterable
 
 import torch
 
-from .hadamard import block_hadamard_inplace
+from .hadamard import block_hadamard_inplace, random_signs
 
 
 class UnsupportedModelError(ValueError):
@@ -289,53 +289,80 @@ def fuse_norms_into_next(model) -> None:
 #   producers (write):  tok_embed (output axis), W_o (out), W_down (out)
 #   consumers (read):   W_q/k/v (in), W_gate/up (in), lm_head (in)
 #
-# Rotation pair: post-mul producer's OUTPUT axis by H, post-mul
-# consumer's INPUT axis by Hᵀ. Since H = Hᵀ for our normalized symmetric
-# Hadamard, both reduce to multiplying along the same axis by H.
-# A producer's bias lives on its output axis, so it rotates with it.
+# The rotation is Q = H·D: block Hadamard H after D = diag(s), where s is
+# a seeded ±1 vector over the hidden channels (randomized Hadamard, as in
+# QuaRot / QuIP#), or D = I for the plain transform (seed=None).
+#
+#   producer:  W' = Q·W  = H·D·W   (output axis: rows × s, then H)
+#   consumer:  W' = W·Qᵀ = W·D·H   (input axis: columns × s, then H)
+#
+# H and D are symmetric, so both are "multiply the residual axis by s,
+# then apply H along it", and every Q a producer writes is undone by the
+# Qᵀ of the next consumer - provided they all share the SAME s. A
+# producer's bias lives on its output axis: b' = H·D·b.
 # ---------------------------------------------------------------------------
-def _rotate_producer(linear, block_size: int) -> None:
-    block_hadamard_inplace(linear.weight.data, axis=0, block=block_size)
+def _hidden_size(model) -> int:
+    emb = _embed_tokens(model)
+    if emb is not None and getattr(emb, "weight", None) is not None:
+        return int(emb.weight.shape[-1])
+    return int(_attn_in_projs(next(iter(_layers(model))))[0].weight.shape[-1])
+
+
+def _rotate_producer(linear, block_size: int, signs: torch.Tensor | None = None) -> None:
+    block_hadamard_inplace(linear.weight.data, axis=0, block=block_size, signs=signs)
     if getattr(linear, "bias", None) is not None:
-        block_hadamard_inplace(linear.bias.data.view(1, -1), axis=-1, block=block_size)
+        block_hadamard_inplace(linear.bias.data.view(1, -1), axis=-1, block=block_size, signs=signs)
 
 
 @torch.no_grad()
-def apply_residual_rotation(model, block_size: int = 128) -> None:
+def apply_residual_rotation(model, block_size: int = 128, seed: int | None = None) -> None:
+    """Rotate every residual-stream weight by Q = H·D (see above). `seed`
+    picks the random signs of D; None means D = I (plain Hadamard)."""
     # Rotating a shared embedding/lm_head tensor from both sides cancels out.
     untie_lm_head(model)
+    signs = None if seed is None else random_signs(_hidden_size(model), seed)
 
-    # Rotate token embeddings (output axis = last dim).
+    def rotate_last_axis(w: torch.Tensor) -> None:
+        block_hadamard_inplace(w, axis=-1, block=block_size, signs=signs)
+
+    # Token embeddings: a producer, but stored [vocab, hidden], so the
+    # residual axis is the last one (e' = Q·e for every row e).
     tok_embed = _embed_tokens(model)
     if tok_embed is not None:
-        block_hadamard_inplace(tok_embed.weight.data, axis=-1, block=block_size)
+        rotate_last_axis(tok_embed.weight.data)
 
     for layer in _layers(model):
         # Consumers — input axis (last dim of weight in PyTorch [out, in])
         for w in (*_attn_in_projs(layer), *_ffn_in_projs(layer)):
-            block_hadamard_inplace(w.weight.data, axis=-1, block=block_size)
-
+            rotate_last_axis(w.weight.data)
         # Producers — output axis (first dim of weight)
-        _rotate_producer(_attn_o(layer), block_size)
-        _rotate_producer(_ffn_down(layer), block_size)
+        _rotate_producer(_attn_o(layer), block_size, signs)
+        _rotate_producer(_ffn_down(layer), block_size, signs)
 
-    # lm_head: input axis.
-    lm_head = _lm_head(model)
+    lm_head = _lm_head(model)  # a consumer
     if lm_head is not None:
-        block_hadamard_inplace(lm_head.weight.data, axis=-1, block=block_size)
+        rotate_last_axis(lm_head.weight.data)
 
 
 # ---------------------------------------------------------------------------
 # Top-level entry point
 # ---------------------------------------------------------------------------
 @torch.no_grad()
-def rotate_llama_model(model, block_size: int = 128, fuse_norms: bool = True):
+def rotate_llama_model(
+    model, block_size: int = 128, fuse_norms: bool = True, seed: int | None = None
+):
     """Rotate `model` in place. Returns it for fluent chaining.
+
+    `seed` selects the randomized Hadamard H·diag(s) with seeded random
+    signs s; None uses the plain Walsh-Hadamard H. Both are exact. The
+    default stays None: measured through llama.cpp's quantizers (README,
+    "Measure on your model"), random signs moved quality by a few percent
+    either way, with no consistent direction across models or quant types.
 
     Raises UnsupportedModelError (before touching any weights) for model
     layouts the rotation would silently break."""
     check_supported(model)
     if fuse_norms:
         fuse_norms_into_next(model)
-    apply_residual_rotation(model, block_size=block_size)
+    apply_residual_rotation(model, block_size=block_size, seed=seed)
     return model
