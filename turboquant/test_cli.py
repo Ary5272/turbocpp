@@ -1827,8 +1827,10 @@ def test_rm_model_deletes_hf_cache_blobs(tmp_path, monkeypatch, capsys):
         ("r2", "b2.gguf", "bbb"),
     ):
         (repo / "snapshots" / rev).mkdir(parents=True, exist_ok=True)
+        # Native separators, as huggingface_hub writes them: Windows can't
+        # follow a relative link whose target is written with "/".
         try:
-            (repo / "snapshots" / rev / name).symlink_to(f"../../blobs/{blob}")
+            (repo / "snapshots" / rev / name).symlink_to(os.path.join("..", "..", "blobs", blob))
         except OSError:  # Windows without developer mode
             pytest.skip("can't create symlinks here (huggingface_hub copies files instead)")
 
