@@ -6,6 +6,8 @@ from `git tag` + commit subjects (see `scripts/gen_changelog.sh`).
 
 ## [Unreleased]
 
+## [v1.1.0] - 2026-12-05
+
 ### Fixed
 
 - `pick-wheel` / `doctor` / the Dockerfile: wheel URLs now match the
@@ -67,6 +69,10 @@ from `git tag` + commit subjects (see `scripts/gen_changelog.sh`).
   QuaRot / QuIP#. Exact and reproducible for every seed; off by default
   (`--seed none`), since it made no consistent difference on the models
   measured (README: "Measure on your model").
+
+## [v1.0.0] - 2026-05-11
+
+production-stable release - mega README rewrite + classifier bump
 
 ## [v0.32.1] - 2026-05-07
 

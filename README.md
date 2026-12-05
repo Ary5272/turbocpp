@@ -126,7 +126,7 @@ script.
 
 ```bash
 $ turbocpp doctor
-turbocpp 1.0.0 doctor — linux
+turbocpp 1.1.0 doctor — linux
   [PASS]  python ≥ 3.10                          3.11.9
   [PASS]  cpu feature variant                    basic_avx2_fma_f16c
   [PASS]  llama-cpp-python                       0.3.16
