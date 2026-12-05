@@ -2,12 +2,13 @@
 
 ## Supported versions
 
-We patch the latest minor release on `main`. No back-port branches.
+We patch the latest minor release on `main`. No back-port branches: a fix
+ships as a new 1.x release, so upgrade within 1.x to get it.
 
 | version  | status        |
 |----------|---------------|
-| 0.x.x    | ✅ supported   |
-| < 0.3    | ❌ unsupported |
+| 1.x.x    | ✅ supported   |
+| < 1.0    | ❌ unsupported |
 
 ## Reporting a vulnerability
 
