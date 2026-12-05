@@ -424,7 +424,10 @@ docker run --rm -v ~/models:/models ghcr.io/ary5272/turbocpp:turboquant \
 ```
 
 A new image is pushed to GHCR on every `main` commit and every `v*` tag
-([docker.yml](.github/workflows/docker.yml)). Build locally pointing
+([docker.yml](.github/workflows/docker.yml)). The plain names above
+(`:cpu`, `:server`, `:turboquant`) follow `main`. To pin a release, add
+its version, e.g. `:v1.1.0-cpu`; `:latest-cpu` (and so on) is the newest
+release. Build locally pointing
 at a different prebuilt wheel (CUDA / AVX-512 / Sapphire Rapids / …):
 
 ```bash

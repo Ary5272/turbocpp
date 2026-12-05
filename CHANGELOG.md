@@ -7,6 +7,14 @@ the tagged commit's subject, for any tag that has none.
 
 ## [Unreleased]
 
+### Fixed
+
+- The GHCR images the README and `docker-compose.yml` name,
+  `ghcr.io/ary5272/turbocpp:cpu`, `:server` and `:turboquant`, are now
+  published (they follow `main`). Only suffixed tags such as `latest-cpu`
+  and `v1.1.0-cpu` existed, so `docker pull` and `docker compose up`
+  failed.
+
 ## [v1.1.0] - 2026-12-05
 
 ### Fixed
