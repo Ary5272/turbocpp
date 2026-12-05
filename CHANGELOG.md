@@ -1,8 +1,9 @@
 # Changelog
 
-All notable changes per release. The "Unreleased" section accumulates
-work on `main` since the last tag; everything below is auto-generated
-from `git tag` + commit subjects (see `scripts/gen_changelog.sh`).
+All notable changes per release. Work on `main` since the last tag
+collects under "Unreleased"; the release commit moves those notes under
+the new version. `scripts/gen_changelog.sh` adds a one-line entry, from
+the tagged commit's subject, for any tag that has none.
 
 ## [Unreleased]
 
